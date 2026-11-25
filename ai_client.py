@@ -13,9 +13,10 @@ from fault_engine import SAFE_MATH_DICT, validate_custom_expression
 from signal_metrics import offline_diagnosis
 
 DEFAULT_GEMINI_MODELS = [
+    "gemini-3.0-flash",
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
     "gemini-2.5-pro",
+    "gemini-2.0-flash",
 ]
 VALID_FAULT_TYPES = ("Bias", "Gain", "Drift", "Stuck", "Custom")
 VALID_TRANSFORMATIONS = (
@@ -65,7 +66,32 @@ def extract_json_payload(raw_text: str) -> Any:
     return json.loads(cleaned[start : end + 1])
 
 
-def check_gemini_connection(api_key: str, model: str = "gemini-2.5-flash") -> Dict[str, Any]:
+def list_available_gemini_models(api_key: str) -> List[str]:
+    """Fetch live generateContent-capable Gemini models sorted with best Flash models first."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    resp = _http_json(url, timeout=15)
+    raw_models = [
+        m["name"].replace("models/", "")
+        for m in resp.get("models", [])
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+    ]
+    # Keep standard gemini text/multimodal models prioritized over specialized tts/image/lite variants
+    def _rank(name: str) -> Tuple[int, int, str]:
+        low = name.lower()
+        if not low.startswith("gemini"):
+            return (9, 0, low)
+        if any(bad in low for bad in ("tts", "image", "audio", "robotics", "computer-use", "customtools")):
+            return (5, 0, low)
+        ver_match = re.search(r"gemini-(\d+)\.(\d+)", low)
+        ver_score = -(int(ver_match.group(1)) * 100 + int(ver_match.group(2))) if ver_match else 0
+        is_flash = 0 if "flash" in low and "lite" not in low else (1 if "pro" in low else 2)
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        return (is_flash, is_preview * 1000 + ver_score, low)
+
+    return sorted(raw_models, key=_rank)
+
+
+def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Dict[str, Any]:
     """Verify Gemini API key and list available generateContent models."""
     key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
@@ -74,26 +100,23 @@ def check_gemini_connection(api_key: str, model: str = "gemini-2.5-flash") -> Di
             "message": "No Gemini API key entered. Paste your key (AIza...) or set GEMINI_API_KEY.",
         }
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-    resp = _http_json(url, timeout=15)
-    models = [
-        m["name"].replace("models/", "")
-        for m in resp.get("models", [])
-        if "generateContent" in m.get("supportedGenerationMethods", [])
-    ]
-    chosen = (model or "gemini-2.5-flash").strip()
+    models = list_available_gemini_models(key)
+    chosen = (model or "").strip() or (models[0] if models else "gemini-3.0-flash")
+    recommended = models[0] if models else chosen
     if models and chosen not in models:
         return {
             "ok": True,
             "available_models": models,
+            "recommended_model": recommended,
             "message": (
-                f"API Key verified! Note: '{chosen}' was not in available models list; "
-                f"available examples: {', '.join(models[:6])}"
+                f"API Key verified! Switched from '{chosen}' (unavailable) to '{recommended}'.\n"
+                f"Available models: {', '.join(models[:6])}"
             ),
         }
     return {
         "ok": True,
         "available_models": models,
+        "recommended_model": chosen,
         "message": f"Connected to Google Gemini API! Model '{chosen}' is ready ({len(models)} models available).",
     }
 
@@ -105,19 +128,22 @@ def call_gemini(
     user_prompt: str,
     image_path: Optional[str] = None,
     expect_json: bool = True,
-) -> Tuple[str, Optional[str]]:
-    """Call Gemini generateContent REST API with optional PNG and automatic fallback."""
+) -> Tuple[str, Optional[str], str]:
+    """Call Gemini generateContent REST API with optional PNG and automatic 404/vision fallback.
+
+    Returns (response_text, optional_note, model_actually_used).
+    """
     key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise ValueError("Gemini API key is required.")
 
-    gem_model = (model or "gemini-2.5-flash").strip()
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{gem_model}:generateContent?key={key}"
-    )
+    gem_model = (model or "gemini-3.0-flash").strip()
 
-    def _send(use_image: bool, use_json_mime: bool) -> str:
+    def _send(target_model: str, use_image: bool, use_json_mime: bool) -> str:
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{target_model}:generateContent?key={key}"
+        )
         parts: List[Dict[str, Any]] = [{"text": f"{system_prompt}\n\n{user_prompt}"}]
         if use_image and image_path and os.path.exists(image_path):
             with open(image_path, "rb") as f:
@@ -138,16 +164,36 @@ def call_gemini(
             raise RuntimeError("Gemini API returned no candidates.")
         return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
 
+    def _call_for_model(target_model: str) -> Tuple[str, Optional[str]]:
+        try:
+            return _send(target_model, use_image=bool(image_path), use_json_mime=expect_json), None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and image_path:
+                text = _send(target_model, use_image=False, use_json_mime=expect_json)
+                return text, f"Model '{target_model}' rejected image attachment; used DSP metrics + text."
+            if exc.code == 400 and expect_json:
+                text = _send(target_model, use_image=False, use_json_mime=False)
+                return text, None
+            raise
+
     try:
-        return _send(use_image=bool(image_path), use_json_mime=expect_json), None
+        text, note = _call_for_model(gem_model)
+        return text, note, gem_model
     except urllib.error.HTTPError as exc:
-        if exc.code == 400 and image_path:
-            # Retry text-only if model rejects image attachment
-            text = _send(use_image=False, use_json_mime=expect_json)
-            return text, "Gemini rejected image attachment for this model; used DSP metrics + text."
-        if exc.code == 400 and expect_json:
-            text = _send(use_image=False, use_json_mime=False)
-            return text, None
+        if exc.code == 404:
+            live_models = list_available_gemini_models(key)
+            for candidate in live_models:
+                if candidate == gem_model:
+                    continue
+                try:
+                    text, note = _call_for_model(candidate)
+                    switch_note = f"Switched from '{gem_model}' (404) to '{candidate}'."
+                    full_note = f"{switch_note} {note}".strip() if note else switch_note
+                    return text, full_note, candidate
+                except urllib.error.HTTPError as inner_exc:
+                    if inner_exc.code == 404:
+                        continue
+                    raise
         raise
 
 
@@ -240,7 +286,9 @@ def build_faults_from_prompt(
         f"User Request: {prompt}"
     )
 
-    raw, _ = call_gemini(key, model, system_prompt, user_prompt, image_path=None, expect_json=True)
+    raw, _, used_model = call_gemini(
+        key, model, system_prompt, user_prompt, image_path=None, expect_json=True
+    )
     try:
         parsed = extract_json_payload(raw)
         faults = sanitize_fault_specs(parsed, time_min, time_max)
@@ -250,12 +298,12 @@ def build_faults_from_prompt(
             f"{user_prompt}\n\nPrevious attempt failed validation with error: {first_err}\n"
             "Fix the expression/JSON strictly using only allowed functions and variables x, t."
         )
-        raw_retry, _ = call_gemini(
-            key, model, system_prompt, repair_prompt, image_path=None, expect_json=True
+        raw_retry, _, used_model = call_gemini(
+            key, used_model, system_prompt, repair_prompt, image_path=None, expect_json=True
         )
         faults = sanitize_fault_specs(extract_json_payload(raw_retry), time_min, time_max)
 
-    return {"faults": faults, "provider": f"Gemini ({model or 'gemini-2.5-flash'})"}
+    return {"faults": faults, "model_used": used_model, "provider": f"Gemini ({used_model})"}
 
 
 def diagnose_signal(
@@ -291,7 +339,7 @@ def diagnose_signal(
         f"Question: {user_question.strip() or 'Diagnose any faults, intervals, and best transformation.'}"
     )
 
-    raw, vision_note = call_gemini(
+    raw, vision_note, used_model = call_gemini(
         key, model, system_prompt, user_prompt, image_path=image_path, expect_json=True
     )
     parsed = extract_json_payload(raw)
@@ -313,7 +361,8 @@ def diagnose_signal(
             parsed.get("transformation_reason", dsp_diag["transformation_reason"])
         ),
         "signal_report": dsp_diag["signal_report"],
-        "provider": f"Gemini ({model or 'gemini-2.5-flash'})",
+        "model_used": used_model,
+        "provider": f"Gemini ({used_model})",
     }
     if vision_note:
         out["vision_note"] = vision_note

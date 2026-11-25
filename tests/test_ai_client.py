@@ -228,6 +228,72 @@ class TestPhase2AI(unittest.TestCase):
             if os.path.exists(png_path):
                 os.remove(png_path)
 
+    @patch("ai_client.urllib.request.urlopen")
+    def test_deprecated_model_404_auto_switches_to_live_model(self, mock_urlopen):
+        calls = {"n": 0}
+
+        def _side_effect(req, timeout=90):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    404,
+                    "Not Found",
+                    {},
+                    io.BytesIO(b"models/gemini-2.5-flash is no longer available"),
+                )
+            if calls["n"] == 2:
+                return _FakeHTTPResponse(
+                    {
+                        "models": [
+                            {
+                                "name": "models/gemini-3.0-flash",
+                                "supportedGenerationMethods": ["generateContent"],
+                            }
+                        ]
+                    }
+                )
+            return _FakeHTTPResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "faults": [
+                                                    {
+                                                        "type": "Custom",
+                                                        "magnitude": 0,
+                                                        "custom": "x + 3*sin(t)",
+                                                        "start": 0.0,
+                                                        "end": 1.0,
+                                                        "reason": "sinusoidal increment",
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        mock_urlopen.side_effect = _side_effect
+        res = build_faults_from_prompt(
+            "AIzaFakeKey123",
+            "gemini-2.5-flash",
+            "1 seconds such that each point gets increased by a value of 3sin(t)",
+            0.0,
+            10.0,
+            1.0,
+        )
+        self.assertEqual(res["model_used"], "gemini-3.0-flash")
+        self.assertEqual(res["faults"][0]["custom"], "x + 3*sin(t)")
+
 
 if __name__ == "__main__":
     unittest.main()

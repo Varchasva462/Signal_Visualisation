@@ -874,6 +874,18 @@ class FaultInjectorGUI(QMainWindow):
         self._set_ai_busy(False)
         self._cleanup_temp_blind_png()
 
+        # Sync dropdown with live available models / fallback model if Gemini returned them
+        avail_models = result.get("available_models")
+        if avail_models:
+            current_txt = result.get("recommended_model") or self.combo_gemini_model.currentText()
+            self.combo_gemini_model.blockSignals(True)
+            self.combo_gemini_model.clear()
+            self.combo_gemini_model.addItems(avail_models)
+            self.combo_gemini_model.setCurrentText(current_txt)
+            self.combo_gemini_model.blockSignals(False)
+        elif result.get("model_used"):
+            self.combo_gemini_model.setCurrentText(result["model_used"])
+
         if task_name == "health_check":
             self.txt_ai_console.setPlainText(result.get("message", "Done."))
             return

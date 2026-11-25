@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -180,18 +181,30 @@ def call_gemini(
         text, note = _call_for_model(gem_model)
         return text, note, gem_model
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        if exc.code in (404, 429, 503):
+            # Brief backoff retry on transient 503/429 before failing over to alternate live models
+            if exc.code in (429, 503):
+                time.sleep(1.0)
+                try:
+                    text, note = _call_for_model(gem_model)
+                    return text, note, gem_model
+                except urllib.error.HTTPError as retry_exc:
+                    if retry_exc.code not in (404, 429, 503):
+                        raise
+                    exc = retry_exc
+
             live_models = list_available_gemini_models(key)
             for candidate in live_models:
                 if candidate == gem_model:
                     continue
                 try:
                     text, note = _call_for_model(candidate)
-                    switch_note = f"Switched from '{gem_model}' (404) to '{candidate}'."
+                    reason = "404" if exc.code == 404 else f"HTTP {exc.code} busy"
+                    switch_note = f"Switched from '{gem_model}' ({reason}) to '{candidate}'."
                     full_note = f"{switch_note} {note}".strip() if note else switch_note
                     return text, full_note, candidate
                 except urllib.error.HTTPError as inner_exc:
-                    if inner_exc.code == 404:
+                    if inner_exc.code in (404, 429, 503):
                         continue
                     raise
         raise

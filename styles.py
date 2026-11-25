@@ -40,4 +40,17 @@ APP_STYLESHEET = """
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
 
     QSplitter::handle { background-color: #cbd5e1; margin: 0px 4px; border-radius: 2px; }
+
+    QTabWidget::pane { border: 1px solid #cbd5e1; border-radius: 8px; background-color: #f8fafc; padding: 4px; }
+    QTabBar::tab { background-color: #e2e8f0; color: #475569; padding: 7px 14px; border-top-left-radius: 6px; border-top-right-radius: 6px; font-family: 'Segoe UI', Arial; font-weight: 700; font-size: 12px; margin-right: 4px; }
+    QTabBar::tab:selected { background-color: #0f172a; color: #ffffff; }
+
+    QFrame#aiSectionCard { border: 1px solid #cbd5e1; border-radius: 8px; background-color: #ffffff; }
+    QLabel#sectionHeader { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11px; font-weight: 800; color: #0f172a; text-transform: uppercase; margin-top: 0px; margin-bottom: 2px; background: transparent; }
+
+    QCheckBox { font-family: 'Segoe UI', Arial; font-size: 12px; color: #334155; font-weight: 600; spacing: 6px; background: transparent; }
+    QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #94a3b8; border-radius: 4px; background-color: #ffffff; }
+    QCheckBox::indicator:checked { background-color: #2563eb; border-color: #2563eb; }
+
+    QTextEdit#aiConsole { background-color: #0f172a; color: #e2e8f0; border: 2px solid #1e293b; border-radius: 8px; padding: 8px; font-family: 'Consolas', monospace; font-size: 12px; }
 """

@@ -1,0 +1,233 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+from ai_client import (
+    build_faults_from_prompt,
+    check_gemini_connection,
+    diagnose_signal,
+    extract_json_payload,
+)
+from fault_engine import apply_fault_sequence
+from signal_metrics import offline_diagnosis
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload):
+        self._data = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestPhase2AI(unittest.TestCase):
+    def setUp(self):
+        self.t = np.linspace(0.0, 10.0, 1000)
+        self.y = np.sin(2.0 * np.pi * self.t)
+        self.df = pd.DataFrame({"Timestamp": self.t, "SensorValue": self.y})
+
+    def test_extract_json_payload(self):
+        raw = '```json\n{"status": "Faulty", "faults": [{"type": "Bias"}]}\n```'
+        parsed = extract_json_payload(raw)
+        self.assertEqual(parsed["status"], "Faulty")
+
+    def test_offline_diagnosis_detects_stuck_and_normal(self):
+        normal = offline_diagnosis(self.t, self.y, baseline_values=self.y)
+        self.assertEqual(normal["status"], "Normal")
+
+        inj_df, _, _, _ = apply_fault_sequence(
+            self.df,
+            [
+                {
+                    "fault_id": 1,
+                    "type": "Stuck",
+                    "magnitude": 0.5,
+                    "start_time": 4.0,
+                    "end_time": 6.0,
+                    "active": True,
+                }
+            ],
+        )
+        faulty = offline_diagnosis(
+            self.t, inj_df["SensorValue"].to_numpy(), baseline_values=self.y
+        )
+        self.assertEqual(faulty["status"], "Faulty")
+        self.assertTrue(len(faulty["highlight_regions"]) >= 1)
+
+    @patch("ai_client.urllib.request.urlopen")
+    def test_check_gemini_connection_and_build_faults_with_self_repair(self, mock_urlopen):
+        mock_urlopen.return_value = _FakeHTTPResponse(
+            {
+                "models": [
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            }
+        )
+        health = check_gemini_connection("AIzaFakeKey123", "gemini-2.5-flash")
+        self.assertTrue(health["ok"])
+        self.assertIn("gemini-2.5-flash", health["message"])
+
+        # Simulate first LLM response with an invalid symbol, then self-repair retry succeeding
+        calls = {"n": 0}
+
+        def _gemini_side_effect(req, timeout=90):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                body = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "faults": [
+                                                    {
+                                                        "type": "Custom",
+                                                        "magnitude": 0,
+                                                        "custom": "bad_func(t)",
+                                                        "start": 0.0,
+                                                        "end": 1.0,
+                                                        "reason": "oops",
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            else:
+                body = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "faults": [
+                                                    {
+                                                        "type": "Custom",
+                                                        "magnitude": 0,
+                                                        "custom": "2*sin(t)",
+                                                        "start": 0.0,
+                                                        "end": 1.0,
+                                                        "reason": "first part",
+                                                    },
+                                                    {
+                                                        "type": "Custom",
+                                                        "magnitude": 0,
+                                                        "custom": "tan(t)",
+                                                        "start": 1.0,
+                                                        "end": 6.0,
+                                                        "reason": "second part",
+                                                    },
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            return _FakeHTTPResponse(body)
+
+        mock_urlopen.side_effect = _gemini_side_effect
+        built = build_faults_from_prompt(
+            "AIzaFakeKey123",
+            "gemini-2.5-flash",
+            "2sin(t) from 0 to 1s and tan(t) from there to 6s",
+            0.0,
+            10.0,
+            1.0,
+        )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(len(built["faults"]), 2)
+        self.assertEqual(built["faults"][0]["custom"], "2*sin(t)")
+        self.assertEqual(built["faults"][1]["custom"], "tan(t)")
+
+    @patch("ai_client.urllib.request.urlopen")
+    def test_diagnose_vision_fallback_on_http_400(self, mock_urlopen):
+        calls = {"n": 0}
+
+        def _side_effect(req, timeout=90):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {}, io.BytesIO(b"image not supported")
+                )
+            return _FakeHTTPResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "status": "Faulty",
+                                                "confidence": "High",
+                                                "summary": "Bias step detected.",
+                                                "fault_hypotheses": [
+                                                    {
+                                                        "type": "Bias",
+                                                        "start_time": 2.0,
+                                                        "end_time": 4.0,
+                                                        "reason": "Step jump.",
+                                                    }
+                                                ],
+                                                "highlight_regions": [
+                                                    {"start_time": 2.0, "end_time": 4.0, "label": "Bias"}
+                                                ],
+                                                "recommended_transformation": "Derivative (dy/dx)",
+                                                "transformation_reason": "Highlights edges.",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        mock_urlopen.side_effect = _side_effect
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tf.write(b"\x89PNG\r\n\x1a\n")
+            png_path = tf.name
+        try:
+            res = diagnose_signal(
+                "AIzaFakeKey123",
+                "gemini-2.5-flash",
+                self.t,
+                self.y,
+                image_path=png_path,
+            )
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(res["status"], "Faulty")
+            self.assertIn("vision_note", res)
+        finally:
+            if os.path.exists(png_path):
+                os.remove(png_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

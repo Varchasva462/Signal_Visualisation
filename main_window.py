@@ -1,6 +1,7 @@
 import json
 import os
-from typing import List, Optional
+import tempfile
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,7 @@ import pyqtgraph.exporters
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -22,37 +24,143 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from ai_client import DEFAULT_GEMINI_MODELS, GeminiWorker
 from csv_mapper import build_standardized_dataframe, inspect_csv
 from fault_engine import apply_fault_sequence, build_ground_truth_metadata
 from styles import APP_STYLESHEET, apply_light_palette
-from widgets import CSVColumnMapperDialog, FaultBlock, NoScrollComboBox
+from widgets import (
+    CSVColumnMapperDialog,
+    FaultBlock,
+    NoScrollComboBox,
+    SmartConsoleTextEdit,
+)
 
 
 class FaultInjectorGUI(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Data & Multi-Fault Toolkit")
-        self.resize(1400, 850)
+        self.resize(1420, 860)
         apply_light_palette(self)
         self.setStyleSheet(APP_STYLESHEET)
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
-        main_layout.setContentsMargins(15, 15, 15, 15)
+        main_layout.setContentsMargins(12, 12, 12, 12)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         main_layout.addWidget(splitter)
 
         self.left_panel = QWidget()
-        self.left_panel.setMinimumWidth(380)
-        self.left_panel.setMaximumWidth(550)
-        tools_layout = QVBoxLayout(self.left_panel)
-        tools_layout.setContentsMargins(0, 0, 0, 0)
+        self.left_panel.setMinimumWidth(385)
+        self.left_panel.setMaximumWidth(560)
+        left_root = QVBoxLayout(self.left_panel)
+        left_root.setContentsMargins(0, 0, 0, 0)
+        left_root.setSpacing(6)
+
+        self.left_tabs = QTabWidget()
+        left_root.addWidget(self.left_tabs)
+
+        self._build_faults_tab()
+        self._build_gemini_tab()
+
+        # RIGHT PANEL
+        self.graph_widget = pg.PlotWidget()
+        self.graph_widget.setBackground("#ffffff")
+        self.graph_widget.setMenuEnabled(False)
+        self.graph_widget.setTitle(
+            '<span style="color: #0f172a; font-family: \'Segoe UI\', sans-serif; '
+            'font-weight: 800; font-size: 16pt; letter-spacing: 0.5px;">'
+            "SIGNAL VISUALIZATION</span>"
+        )
+        self.graph_widget.addLegend(offset=(10, 10))
+        self.graph_widget.getPlotItem().legend.setPen(pg.mkPen("#e2e8f0"))
+        self.graph_widget.getPlotItem().legend.setBrush(pg.mkBrush("#f8fafc"))
+
+        self.grid_x, self.grid_y, self.invert_x, self.invert_y, self.zoom_mode = (
+            True,
+            True,
+            False,
+            False,
+            False,
+        )
+        self.graph_widget.showGrid(x=self.grid_x, y=self.grid_y, alpha=0.15)
+        self.graph_widget.setLabel(
+            "left",
+            '<span style="color: #475569; font-family: \'Segoe UI\'; '
+            'font-weight: bold; font-size: 12px;">Sensor Value</span>',
+        )
+        self.graph_widget.setLabel(
+            "bottom",
+            '<span style="color: #475569; font-family: \'Segoe UI\'; '
+            'font-weight: bold; font-size: 12px;">Time / Transformed X</span>',
+        )
+
+        self.base_curve = self.graph_widget.plot(
+            [], [], pen=pg.mkPen("#2563eb", width=2.5), name="Base Data"
+        )
+        self.inj_curve = self.graph_widget.plot(
+            [],
+            [],
+            pen=pg.mkPen("#dc2626", width=2.5, style=Qt.PenStyle.DashLine),
+            name="Injected Data",
+        )
+        self.inj_curve.setVisible(False)
+
+        self.vLine = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DashLine),
+        )
+        self.hLine = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DashLine),
+        )
+        self.graph_widget.addItem(self.vLine, ignoreBounds=True)
+        self.graph_widget.addItem(self.hLine, ignoreBounds=True)
+        self.vLine.setVisible(False)
+        self.hLine.setVisible(False)
+        self.proxy = pg.SignalProxy(
+            self.graph_widget.scene().sigMouseMoved, rateLimit=60, slot=self.mouse_moved
+        )
+
+        splitter.addWidget(self.left_panel)
+        splitter.addWidget(self.graph_widget)
+        splitter.setSizes([420, 1000])
+
+        self.df: Optional[pd.DataFrame] = None
+        self.injected_df: Optional[pd.DataFrame] = None
+        self.current_filename = "None"
+        self.current_file_dir = os.getcwd()
+        self.plot_x = None
+        self.plot_y = None
+        self.plot_inj_x = None
+        self.plot_inj_y = None
+
+        self.fault_blocks: List[FaultBlock] = []
+        self.active_faults = None
+        self.master_mask = None
+        self.expanded_mask = None
+        self.triage_regions: List[pg.LinearRegionItem] = []
+
+        self._active_worker: Optional[GeminiWorker] = None
+        self._temp_blind_png: Optional[str] = None
+        self._last_recommended_tx: Optional[str] = None
+
+        self.set_controls_enabled(False)
+
+    def _build_faults_tab(self):
+        tab = QWidget()
+        tab.setObjectName("scrollContainer")
+        tools_layout = QVBoxLayout(tab)
+        tools_layout.setContentsMargins(6, 6, 6, 6)
         tools_layout.setSpacing(6)
 
         self.lbl_telemetry_title = QLabel("Dashboard & Telemetry")
@@ -64,14 +172,14 @@ class FaultInjectorGUI(QMainWindow):
             "Source: None\nStatus: Original Signal\n------------------\nTime:  --\nValue: --"
         )
         self.lbl_telemetry.setStyleSheet(
-            "font-family: 'Consolas', monospace; font-size: 13px; font-weight: bold; "
+            "font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; "
             "color: #38bdf8; background-color: #0f172a; border: 2px solid #1e293b; "
-            "border-radius: 8px; padding: 10px; margin-top: 0px; line-height: 1.4;"
+            "border-radius: 8px; padding: 8px 10px; margin-top: 0px; line-height: 1.35;"
         )
 
         line1 = QFrame()
         line1.setFrameShape(QFrame.Shape.HLine)
-        line1.setStyleSheet("color: #e2e8f0; margin-top: 4px; margin-bottom: 4px;")
+        line1.setStyleSheet("color: #e2e8f0; margin-top: 2px; margin-bottom: 2px;")
 
         self.btn_load = QPushButton("📂 Load CSV Data")
         self.btn_load.setStyleSheet("background-color: #2563eb; font-size: 13px;")
@@ -188,86 +296,148 @@ class FaultInjectorGUI(QMainWindow):
         tools_layout.addWidget(self.math_pad)
         tools_layout.addLayout(options_layout)
 
-        self.set_controls_enabled(False)
+        self.left_tabs.addTab(tab, "⚡ Faults && Data")
 
-        # RIGHT PANEL
-        self.graph_widget = pg.PlotWidget()
-        self.graph_widget.setBackground("#ffffff")
-        self.graph_widget.setMenuEnabled(False)
-        self.graph_widget.setTitle(
-            '<span style="color: #0f172a; font-family: \'Segoe UI\', sans-serif; '
-            'font-weight: 800; font-size: 16pt; letter-spacing: 0.5px;">'
-            "SIGNAL VISUALIZATION</span>"
-        )
-        self.graph_widget.addLegend(offset=(10, 10))
-        self.graph_widget.getPlotItem().legend.setPen(pg.mkPen("#e2e8f0"))
-        self.graph_widget.getPlotItem().legend.setBrush(pg.mkBrush("#f8fafc"))
+    def _make_card(self, title: str):
+        card = QFrame()
+        card.setObjectName("aiSectionCard")
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lyt = QVBoxLayout(card)
+        lyt.setContentsMargins(10, 8, 10, 10)
+        lyt.setSpacing(6)
+        lbl = QLabel(title)
+        lbl.setObjectName("sectionHeader")
+        lyt.addWidget(lbl)
+        return card, lyt
 
-        self.grid_x, self.grid_y, self.invert_x, self.invert_y, self.zoom_mode = (
-            True,
-            True,
-            False,
-            False,
-            False,
-        )
-        self.graph_widget.showGrid(x=self.grid_x, y=self.grid_y, alpha=0.15)
-        self.graph_widget.setLabel(
-            "left",
-            '<span style="color: #475569; font-family: \'Segoe UI\'; '
-            'font-weight: bold; font-size: 12px;">Sensor Value</span>',
-        )
-        self.graph_widget.setLabel(
-            "bottom",
-            '<span style="color: #475569; font-family: \'Segoe UI\'; '
-            'font-weight: bold; font-size: 12px;">Time / Transformed X</span>',
-        )
+    def _build_gemini_tab(self):
+        tab = QWidget()
+        tab.setObjectName("scrollContainer")
+        self.ai_scroll = QScrollArea()
+        self.ai_scroll.setWidgetResizable(True)
+        self.ai_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.ai_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
-        self.base_curve = self.graph_widget.plot(
-            [], [], pen=pg.mkPen("#2563eb", width=2.5), name="Base Data"
+        self.ai_scroll_content = QWidget()
+        self.ai_scroll_content.setObjectName("scrollContainer")
+        self.ai_scroll_content.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.inj_curve = self.graph_widget.plot(
-            [],
-            [],
-            pen=pg.mkPen("#dc2626", width=2.5, style=Qt.PenStyle.DashLine),
-            name="Injected Data",
-        )
-        self.inj_curve.setVisible(False)
+        lyt = QVBoxLayout(self.ai_scroll_content)
+        lyt.setContentsMargins(6, 6, 8, 8)
+        lyt.setSpacing(8)
+        lyt.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.vLine = pg.InfiniteLine(
-            angle=90,
-            movable=False,
-            pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.hLine = pg.InfiniteLine(
-            angle=0,
-            movable=False,
-            pen=pg.mkPen("#94a3b8", width=1, style=Qt.PenStyle.DashLine),
-        )
-        self.graph_widget.addItem(self.vLine, ignoreBounds=True)
-        self.graph_widget.addItem(self.hLine, ignoreBounds=True)
-        self.vLine.setVisible(False)
-        self.hLine.setVisible(False)
-        self.proxy = pg.SignalProxy(
-            self.graph_widget.scene().sigMouseMoved, rateLimit=60, slot=self.mouse_moved
-        )
+        # Card 1: Gemini API Setup
+        c_api, api_lyt = self._make_card("1. Google Gemini API Setup")
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
+        self.combo_gemini_model = NoScrollComboBox()
+        self.combo_gemini_model.setEditable(True)
+        self.combo_gemini_model.addItems(DEFAULT_GEMINI_MODELS)
+        self.combo_gemini_model.setMinimumWidth(0)
 
-        splitter.addWidget(self.left_panel)
-        splitter.addWidget(self.graph_widget)
-        splitter.setSizes([410, 990])
+        self.btn_test_gemini = QPushButton("Test Connection")
+        self.btn_test_gemini.setStyleSheet("background-color: #0284c7; padding: 6px 10px;")
+        self.btn_test_gemini.clicked.connect(self.check_gemini_api)
+        model_row.addWidget(self.combo_gemini_model, stretch=1)
+        model_row.addWidget(self.btn_test_gemini)
+        api_lyt.addLayout(model_row)
 
-        self.df: Optional[pd.DataFrame] = None
-        self.injected_df: Optional[pd.DataFrame] = None
-        self.current_filename = "None"
-        self.current_file_dir = os.getcwd()
-        self.plot_x = None
-        self.plot_y = None
-        self.plot_inj_x = None
-        self.plot_inj_y = None
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        self.input_api_key = QLineEdit(os.environ.get("GEMINI_API_KEY", ""))
+        self.input_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_api_key.setMinimumWidth(0)
+        self.input_api_key.setPlaceholderText("Paste Gemini API Key (AIza...)")
 
-        self.fault_blocks: List[FaultBlock] = []
-        self.active_faults = None
-        self.master_mask = None
-        self.expanded_mask = None
+        self.btn_toggle_key = QPushButton("Show")
+        self.btn_toggle_key.setCheckable(True)
+        self.btn_toggle_key.setStyleSheet("background-color: #475569; padding: 6px 10px;")
+        self.btn_toggle_key.toggled.connect(self._toggle_api_key_visibility)
+        key_row.addWidget(self.input_api_key, stretch=1)
+        key_row.addWidget(self.btn_toggle_key)
+        api_lyt.addLayout(key_row)
+
+        self.chk_attach_png = QCheckBox("Attach Blind PNG (Multimodal Vision + DSP)")
+        self.chk_attach_png.setChecked(True)
+        api_lyt.addWidget(self.chk_attach_png)
+        lyt.addWidget(c_api)
+
+        # Card 2: Plain-English Fault Builder
+        c_build, build_lyt = self._make_card("2. Plain-English Fault Builder (Gemini)")
+        self.input_fault_prompt = QLineEdit()
+        self.input_fault_prompt.setMinimumWidth(0)
+        self.input_fault_prompt.setPlaceholderText(
+            "e.g. 2sin(t) from 0 to 1s and tan(t) from there to 6s"
+        )
+        build_lyt.addWidget(self.input_fault_prompt)
+
+        b_row = QHBoxLayout()
+        b_row.setSpacing(6)
+        self.btn_build_faults = QPushButton("✨ Build Faults")
+        self.btn_build_faults.setStyleSheet("background-color: #7c3aed;")
+        self.btn_build_faults.clicked.connect(self.build_faults_with_gemini)
+
+        self.chk_replace_faults = QCheckBox("Replace existing")
+        self.chk_replace_faults.setChecked(True)
+        b_row.addWidget(self.btn_build_faults, stretch=1)
+        b_row.addWidget(self.chk_replace_faults)
+        build_lyt.addLayout(b_row)
+        lyt.addWidget(c_build)
+
+        # Card 3: Signal Diagnosis & Plot Highlights
+        c_diag, diag_lyt = self._make_card("3. Signal Diagnosis && Plot Highlights")
+        self.input_diag_question = QLineEdit()
+        self.input_diag_question.setMinimumWidth(0)
+        self.input_diag_question.setPlaceholderText("Optional question about this signal...")
+        diag_lyt.addWidget(self.input_diag_question)
+
+        d_row = QHBoxLayout()
+        d_row.setSpacing(6)
+        self.btn_diagnose = QPushButton("🔍 Diagnose && Highlight")
+        self.btn_diagnose.setMinimumWidth(0)
+        self.btn_diagnose.setStyleSheet("background-color: #ea580c;")
+        self.btn_diagnose.clicked.connect(self.diagnose_current_signal)
+
+        self.btn_clear_highlights = QPushButton("Clear Overlays")
+        self.btn_clear_highlights.setMinimumWidth(0)
+        self.btn_clear_highlights.setStyleSheet("background-color: #475569;")
+        self.btn_clear_highlights.clicked.connect(self.clear_triage_highlights)
+        d_row.addWidget(self.btn_diagnose, stretch=2)
+        d_row.addWidget(self.btn_clear_highlights, stretch=1)
+        diag_lyt.addLayout(d_row)
+
+        self.btn_apply_suggested_tx = QPushButton("Apply Suggested Transformation")
+        self.btn_apply_suggested_tx.setMinimumWidth(0)
+        self.btn_apply_suggested_tx.setStyleSheet("background-color: #2563eb;")
+        self.btn_apply_suggested_tx.setEnabled(False)
+        self.btn_apply_suggested_tx.clicked.connect(self.apply_suggested_transformation)
+        diag_lyt.addWidget(self.btn_apply_suggested_tx)
+
+        self.txt_ai_console = SmartConsoleTextEdit()
+        self.txt_ai_console.setObjectName("aiConsole")
+        self.txt_ai_console.setReadOnly(True)
+        self.txt_ai_console.setFixedHeight(200)
+        self.txt_ai_console.setPlainText(
+            "Gemini AI tab ready.\n"
+            "1) Paste your Google Gemini API key and click 'Test Connection'.\n"
+            "2) Load a CSV, then build faults or diagnose signals."
+        )
+        diag_lyt.addWidget(self.txt_ai_console)
+        lyt.addWidget(c_diag)
+
+        self.ai_scroll.setWidget(self.ai_scroll_content)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.ai_scroll)
+        self.left_tabs.addTab(tab, "✨ Gemini AI")
+
+    def _toggle_api_key_visibility(self, checked: bool):
+        self.input_api_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        )
+        self.btn_toggle_key.setText("Hide" if checked else "Show")
 
     def insert_math(self, text):
         widget = QApplication.focusWidget()
@@ -286,11 +456,23 @@ class FaultInjectorGUI(QMainWindow):
             widget.backspace()
 
     def set_controls_enabled(self, state: bool):
-        self.btn_add_fault.setEnabled(state)
-        self.btn_export.setEnabled(state)
-        self.btn_export_blind.setEnabled(state)
-        self.combo_plot_options.setEnabled(state)
-        self.combo_math.setEnabled(state)
+        for btn in (
+            self.btn_add_fault,
+            self.btn_export,
+            self.btn_export_blind,
+            self.combo_plot_options,
+            self.combo_math,
+            self.btn_build_faults,
+            self.btn_diagnose,
+            self.btn_clear_highlights,
+        ):
+            btn.setEnabled(state)
+
+    def _set_ai_busy(self, busy: bool):
+        has_data = self.df is not None
+        self.btn_test_gemini.setEnabled(not busy)
+        self.btn_build_faults.setEnabled(has_data and not busy)
+        self.btn_diagnose.setEnabled(has_data and not busy)
 
     def handle_plot_options(self, index):
         if index == 0:
@@ -316,6 +498,14 @@ class FaultInjectorGUI(QMainWindow):
             self.graph_widget.getViewBox().setMouseMode(mode)
         self.combo_plot_options.setCurrentIndex(0)
 
+    def clear_all_fault_blocks(self, replot: bool = True):
+        for block in self.fault_blocks.copy():
+            self.faults_layout.removeWidget(block)
+            block.deleteLater()
+            self.fault_blocks.remove(block)
+        if replot:
+            self.apply_faults()
+
     def load_csv_from_path(self, file_path: str, auto_accept_mapping: bool = False) -> bool:
         """Inspect and load a CSV file, invoking Smart CSV Mapper for non-standard headers."""
         try:
@@ -340,10 +530,8 @@ class FaultInjectorGUI(QMainWindow):
         self.current_file_dir = os.path.dirname(os.path.abspath(file_path))
         self.df = clean_df
 
-        for block in self.fault_blocks.copy():
-            self.faults_layout.removeWidget(block)
-            block.deleteLater()
-            self.fault_blocks.remove(block)
+        self.clear_all_fault_blocks(replot=False)
+        self.clear_triage_highlights()
 
         self.injected_df = self.df.copy()
         self.active_faults = None
@@ -477,7 +665,7 @@ class FaultInjectorGUI(QMainWindow):
                 self.injected_df.to_csv(file_path, index=False)
 
     def render_blind_waveform_png(self, output_path: str, width: int = 1000):
-        """Render the full signal in solid blue without fault dashes, crosshairs, or legend."""
+        """Render the full signal in solid blue without fault dashes, overlays, crosshairs, or legend."""
         if self.df is None:
             raise ValueError("No signal loaded.")
 
@@ -498,6 +686,7 @@ class FaultInjectorGUI(QMainWindow):
         prev_inj_visible = self.inj_curve.isVisible()
         prev_legend_visible = legend.isVisible() if legend is not None else False
         prev_base_x, prev_base_y = self.base_curve.getData()
+        prev_region_vis = [r.isVisible() for r in self.triage_regions]
 
         try:
             self.inj_curve.setVisible(False)
@@ -505,6 +694,8 @@ class FaultInjectorGUI(QMainWindow):
             self.hLine.setVisible(False)
             if legend is not None:
                 legend.setVisible(False)
+            for region in self.triage_regions:
+                region.setVisible(False)
 
             self.base_curve.setData(blind_x, blind_y)
             QApplication.processEvents()
@@ -518,6 +709,8 @@ class FaultInjectorGUI(QMainWindow):
             self.inj_curve.setVisible(prev_inj_visible)
             if legend is not None:
                 legend.setVisible(prev_legend_visible)
+            for region, was_vis in zip(self.triage_regions, prev_region_vis):
+                region.setVisible(was_vis)
 
     def export_blind_test_sample(self):
         if self.df is None:
@@ -561,6 +754,183 @@ class FaultInjectorGUI(QMainWindow):
             "Blind Sample Exported",
             f"Saved:\n• {png_path}\n• {csv_path}\n• {gt_path}",
         )
+
+    def _start_worker(self, task_name: str, payload: Dict[str, Any]):
+        if self._active_worker is not None and self._active_worker.isRunning():
+            QMessageBox.information(self, "Gemini Busy", "Please wait for the current AI call to finish.")
+            return
+        self._set_ai_busy(True)
+        self.txt_ai_console.setPlainText(f"Running '{task_name}'...")
+        worker = GeminiWorker(task_name, payload, parent=self)
+        worker.task_finished.connect(self._on_ai_finished)
+        worker.task_failed.connect(self._on_ai_failed)
+        self._active_worker = worker
+        worker.start()
+
+    def _cleanup_temp_blind_png(self):
+        if self._temp_blind_png and os.path.exists(self._temp_blind_png):
+            try:
+                os.remove(self._temp_blind_png)
+            except OSError:
+                pass
+        self._temp_blind_png = None
+
+    def check_gemini_api(self):
+        self._start_worker(
+            "health_check",
+            {
+                "api_key": self.input_api_key.text().strip(),
+                "model": self.combo_gemini_model.currentText().strip(),
+            },
+        )
+
+    def build_faults_with_gemini(self):
+        if self.df is None:
+            return
+        prompt = self.input_fault_prompt.text().strip()
+        if not prompt:
+            QMessageBox.warning(self, "Missing Prompt", "Enter a plain-English or math fault description.")
+            return
+        t = self.df["Timestamp"].to_numpy(dtype=float)
+        y = self.df["SensorValue"].to_numpy(dtype=float)
+        self._start_worker(
+            "build_faults",
+            {
+                "api_key": self.input_api_key.text().strip(),
+                "model": self.combo_gemini_model.currentText().strip(),
+                "prompt": prompt,
+                "time_min": float(t.min()),
+                "time_max": float(t.max()),
+                "amp_scale": max(float(np.std(y)), 0.5),
+            },
+        )
+
+    def diagnose_current_signal(self):
+        if self.df is None:
+            return
+        api_key = self.input_api_key.text().strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        target_df = (
+            self.injected_df
+            if (self.master_mask is not None and self.master_mask.any())
+            else self.df
+        )
+
+        img_path = None
+        if api_key and self.chk_attach_png.isChecked():
+            fd, tmp_png = tempfile.mkstemp(suffix="_blind.png")
+            os.close(fd)
+            self._temp_blind_png = tmp_png
+            self.render_blind_waveform_png(tmp_png, width=1000)
+            img_path = tmp_png
+
+        self._start_worker(
+            "diagnose",
+            {
+                "api_key": api_key,
+                "model": self.combo_gemini_model.currentText().strip(),
+                "timestamps": target_df["Timestamp"].to_numpy(dtype=float),
+                "values": target_df["SensorValue"].to_numpy(dtype=float),
+                "baseline_values": self.df["SensorValue"].to_numpy(dtype=float),
+                "image_path": img_path,
+                "user_question": self.input_diag_question.text().strip(),
+            },
+        )
+
+    def clear_triage_highlights(self):
+        for region in self.triage_regions:
+            self.graph_widget.removeItem(region)
+        self.triage_regions.clear()
+        self._last_recommended_tx = None
+        self.btn_apply_suggested_tx.setEnabled(False)
+        self.btn_apply_suggested_tx.setText("Apply Suggested Transformation")
+
+    def _apply_triage_highlights(self, regions: List[Dict[str, Any]]):
+        self.clear_triage_highlights()
+        for reg in regions:
+            try:
+                st = float(reg["start_time"])
+                en = float(reg["end_time"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if st > en:
+                st, en = en, st
+            item = pg.LinearRegionItem(
+                values=[st, en],
+                movable=False,
+                brush=pg.mkBrush(234, 88, 12, 42),
+                pen=pg.mkPen("#ea580c", width=1, style=Qt.PenStyle.DotLine),
+            )
+            item.setZValue(-10)
+            self.graph_widget.addItem(item)
+            self.triage_regions.append(item)
+
+    def apply_suggested_transformation(self):
+        if self._last_recommended_tx:
+            idx = self.combo_math.findText(self._last_recommended_tx)
+            if idx >= 0:
+                self.combo_math.setCurrentIndex(idx)
+
+    def _on_ai_finished(self, task_name: str, result: Dict[str, Any]):
+        self._set_ai_busy(False)
+        self._cleanup_temp_blind_png()
+
+        if task_name == "health_check":
+            self.txt_ai_console.setPlainText(result.get("message", "Done."))
+            return
+
+        if task_name == "build_faults":
+            faults = result.get("faults", [])
+            if self.chk_replace_faults.isChecked():
+                self.clear_all_fault_blocks(replot=False)
+            for item in faults:
+                block = self.add_fault_block()
+                if block is not None:
+                    block.set_parameters(
+                        item["type"],
+                        item.get("magnitude", 1.0),
+                        item["start"],
+                        item["end"],
+                        custom_expr=item.get("custom", ""),
+                        active=True,
+                        record_history=True,
+                    )
+            self.apply_faults()
+            lines = [f"Built {len(faults)} fault block(s) via {result.get('provider', 'Gemini')}:"]
+            for idx, f in enumerate(faults, 1):
+                detail = f"expr='{f['custom']}'" if f["type"] == "Custom" else f"mag={f['magnitude']}"
+                lines.append(f"  {idx}. {f['type']} ({detail}) [{f['start']}s – {f['end']}s]")
+            self.txt_ai_console.setPlainText("\n".join(lines))
+            return
+
+        if task_name == "diagnose":
+            self._apply_triage_highlights(result.get("highlight_regions", []))
+            rec_tx = result.get("recommended_transformation", "Original Signal")
+            self._last_recommended_tx = rec_tx
+            self.btn_apply_suggested_tx.setEnabled(rec_tx != self.combo_math.currentText())
+            self.btn_apply_suggested_tx.setText(f"Apply Suggested: {rec_tx}")
+
+            lines = [
+                f"Provider:   {result.get('provider', 'Gemini')}",
+                f"Status:     {result.get('status', '?')} (Confidence: {result.get('confidence', '?')})",
+                f"Summary:    {result.get('summary', '')}",
+                f"Transform:  {rec_tx} — {result.get('transformation_reason', '')}",
+            ]
+            if result.get("vision_note"):
+                lines.append(f"Note:       {result['vision_note']}")
+            hyps = result.get("fault_hypotheses", [])
+            if hyps:
+                lines.append("Hypotheses:")
+                for h in hyps:
+                    lines.append(
+                        f"  • {h.get('type', '?')} [{h.get('start_time', '?')}s–{h.get('end_time', '?')}s]: {h.get('reason', '')}"
+                    )
+            self.txt_ai_console.setPlainText("\n".join(lines))
+
+    def _on_ai_failed(self, task_name: str, error_msg: str):
+        self._set_ai_busy(False)
+        self._cleanup_temp_blind_png()
+        self.txt_ai_console.setPlainText(f"[{task_name} failed]\n{error_msg}")
+        QMessageBox.warning(self, "Gemini AI Error", f"{task_name} failed:\n{error_msg}")
 
     def update_telemetry_ui(self, status, x_val, y_val):
         math_op = self.combo_math.currentText()

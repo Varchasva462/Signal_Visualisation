@@ -78,6 +78,39 @@ class TestPhase1GUI(unittest.TestCase):
             self.assertLessEqual(block.width(), vp_w + 2)
         self.assertGreater(self.win.scroll_area.verticalScrollBar().maximum(), 0)
 
+        # Verify Gemini AI tab fits cleanly inside viewport without horizontal overflow
+        self.win.left_tabs.setCurrentIndex(1)
+        for _ in range(3):
+            QApplication.processEvents()
+        ai_vp_w = self.win.ai_scroll.viewport().width()
+        self.assertLessEqual(self.win.ai_scroll_content.width(), ai_vp_w + 2)
+
+    def test_triage_overlays_and_blind_png_hide_restore(self):
+        b1 = self.win.fault_blocks[0]
+        b1.set_parameters("Bias", 2.0, 2.0, 4.0, active=True, record_history=True)
+        self.win.apply_faults()
+        self.win._on_ai_finished(
+            "diagnose",
+            {
+                "provider": "Offline DSP Fallback",
+                "status": "Faulty",
+                "confidence": "High",
+                "summary": "Bias step detected.",
+                "recommended_transformation": "Derivative (dy/dx)",
+                "transformation_reason": "Highlights edges.",
+                "highlight_regions": [{"start_time": 2.0, "end_time": 4.0, "label": "Bias"}],
+                "fault_hypotheses": [],
+            },
+        )
+        self.assertEqual(len(self.win.triage_regions), 1)
+        self.assertTrue(self.win.btn_apply_suggested_tx.isEnabled())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png_p = os.path.join(tmp, "blind.png")
+            self.win.render_blind_waveform_png(png_p, width=800)
+            self.assertTrue(os.path.exists(png_p))
+        self.assertTrue(self.win.triage_regions[0].isVisible())
+
     def test_smart_csv_mapping_integration(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "arb.csv")

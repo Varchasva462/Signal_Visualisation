@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
 )
 
@@ -25,6 +26,23 @@ class NoScrollSpinBox(QDoubleSpinBox):
 class NoScrollComboBox(QComboBox):
     def wheelEvent(self, event):
         event.ignore()
+
+
+class SmartConsoleTextEdit(QTextEdit):
+    """Passes wheel events to parent scroll area when console has no overflow."""
+
+    def wheelEvent(self, event):
+        sb = self.verticalScrollBar()
+        if sb.maximum() == 0:
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if (delta > 0 and sb.value() == sb.minimum()) or (
+            delta < 0 and sb.value() == sb.maximum()
+        ):
+            event.ignore()
+            return
+        super().wheelEvent(event)
 
 
 class FaultBlock(QFrame):

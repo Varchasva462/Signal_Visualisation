@@ -387,7 +387,7 @@ class FaultInjectorGUI(QMainWindow):
         lyt.addWidget(c_build)
 
         # Card 3: Signal Diagnosis & Plot Highlights
-        c_diag, diag_lyt = self._make_card("3. Signal Diagnosis && Plot Highlights")
+        c_diag, diag_lyt = self._make_card("3. Signal Diagnosis & Plot Highlights")
         self.input_diag_question = QLineEdit()
         self.input_diag_question.setMinimumWidth(0)
         self.input_diag_question.setPlaceholderText("Optional question about this signal...")

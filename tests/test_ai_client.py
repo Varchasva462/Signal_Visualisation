@@ -381,6 +381,65 @@ class TestPhase2AI(unittest.TestCase):
         self.assertEqual(res["model_used"], "gemini-2.5-flash-lite")
         self.assertEqual(res["faults"][0]["custom"], "2*sin(t)")
 
+    @patch("ai_client.urllib.request.urlopen")
+    def test_read_timeout_fails_over_to_alternate_model(self, mock_urlopen):
+        calls = {"n": 0}
+
+        def _side_effect(req, timeout=25):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("The read operation timed out")
+            if calls["n"] == 2:
+                return _FakeHTTPResponse(
+                    {
+                        "models": [
+                            {
+                                "name": "models/gemini-3.0-flash",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                            {
+                                "name": "models/gemini-2.0-flash",
+                                "supportedGenerationMethods": ["generateContent"],
+                            },
+                        ]
+                    }
+                )
+            return _FakeHTTPResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "faults": [
+                                                    {
+                                                        "type": "Custom",
+                                                        "magnitude": 0,
+                                                        "custom": "2*sin(t)",
+                                                        "start": 0.0,
+                                                        "end": 1.0,
+                                                        "reason": "sine",
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        mock_urlopen.side_effect = _side_effect
+        res = build_faults_from_prompt(
+            "AIzaFakeKey123", "gemini-3.0-flash", "2sin(t) from 0 to 1 second", 0.0, 10.0, 1.0
+        )
+        self.assertEqual(res["model_used"], "gemini-2.0-flash")
+        self.assertEqual(res["faults"][0]["custom"], "2*sin(t)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -130,7 +130,7 @@ def call_gemini(
     image_path: Optional[str] = None,
     expect_json: bool = True,
 ) -> Tuple[str, Optional[str], str]:
-    """Call Gemini generateContent REST API with optional PNG and automatic 404/vision fallback.
+    """Call Gemini generateContent REST API with optional PNG and automatic 404/503/timeout failover.
 
     Returns (response_text, optional_note, model_actually_used).
     """
@@ -159,7 +159,7 @@ def call_gemini(
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
-        resp = _http_json(endpoint, payload=payload, timeout=90)
+        resp = _http_json(endpoint, payload=payload, timeout=25)
         cands = resp.get("candidates", [])
         if not cands:
             raise RuntimeError("Gemini API returned no candidates.")
@@ -177,36 +177,44 @@ def call_gemini(
                 return text, None
             raise
 
+    def _is_retryable_exc(err: Exception) -> Optional[str]:
+        if isinstance(err, urllib.error.HTTPError) and err.code in (404, 429, 503):
+            return "404" if err.code == 404 else f"HTTP {err.code} busy"
+        if isinstance(err, (TimeoutError, urllib.error.URLError)):
+            return "timed out"
+        return None
+
     try:
         text, note = _call_for_model(gem_model)
         return text, note, gem_model
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 429, 503):
-            # Brief backoff retry on transient 503/429 before failing over to alternate live models
-            if exc.code in (429, 503):
-                time.sleep(1.0)
-                try:
-                    text, note = _call_for_model(gem_model)
-                    return text, note, gem_model
-                except urllib.error.HTTPError as retry_exc:
-                    if retry_exc.code not in (404, 429, 503):
-                        raise
-                    exc = retry_exc
+    except Exception as exc:
+        reason = _is_retryable_exc(exc)
+        if not reason:
+            raise
 
-            live_models = list_available_gemini_models(key)
-            for candidate in live_models:
-                if candidate == gem_model:
-                    continue
-                try:
-                    text, note = _call_for_model(candidate)
-                    reason = "404" if exc.code == 404 else f"HTTP {exc.code} busy"
-                    switch_note = f"Switched from '{gem_model}' ({reason}) to '{candidate}'."
-                    full_note = f"{switch_note} {note}".strip() if note else switch_note
-                    return text, full_note, candidate
-                except urllib.error.HTTPError as inner_exc:
-                    if inner_exc.code in (404, 429, 503):
-                        continue
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+            time.sleep(0.8)
+            try:
+                text, note = _call_for_model(gem_model)
+                return text, note, gem_model
+            except Exception as retry_exc:
+                reason = _is_retryable_exc(retry_exc)
+                if not reason:
                     raise
+
+        live_models = list_available_gemini_models(key)
+        for candidate in live_models:
+            if candidate == gem_model:
+                continue
+            try:
+                text, note = _call_for_model(candidate)
+                switch_note = f"Switched from '{gem_model}' ({reason}) to '{candidate}'."
+                full_note = f"{switch_note} {note}".strip() if note else switch_note
+                return text, full_note, candidate
+            except Exception as inner_exc:
+                if _is_retryable_exc(inner_exc):
+                    continue
+                raise
         raise
 
 

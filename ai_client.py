@@ -337,7 +337,11 @@ def diagnose_signal(
 
     system_prompt = (
         "You are an expert sensor fault diagnostics engineer. "
-        "Analyze the deterministic DSP measurements (and blind waveform PNG if attached) without inventing numbers. "
+        "Analyze the deterministic DSP measurements (and blind waveform PNG if attached) without inventing numbers.\n"
+        "IMPORTANT: If 'baseline_comparison' is present in the DSP report with 'modified_sample_fraction' > 0, "
+        "the current signal differs from the loaded Base Data baseline — you MUST classify 'status' as 'Faulty', "
+        "explain how it differs from the baseline (e.g. amplitude/frequency/waveform replacement, offset, drift, stuck), "
+        "and include the affected intervals from 'deviation_intervals' in 'highlight_regions'.\n"
         "Return strict JSON with keys:\n"
         '  "status": "Normal" | "Faulty" | "Uncertain",\n'
         '  "confidence": "High" | "Medium" | "Low",\n'
@@ -363,12 +367,29 @@ def diagnose_signal(
     if rec_tx not in VALID_TRANSFORMATIONS:
         rec_tx = dsp_diag["recommended_transformation"]
 
+    # Guard against LLM falsely reporting Normal when exact baseline comparison proves signal was modified
+    base_cmp = dsp_diag["signal_report"].get("baseline_comparison")
+    status = str(parsed.get("status", dsp_diag["status"]))
+    hyps = parsed.get("fault_hypotheses") or []
+    regions = parsed.get("highlight_regions") or []
+    summary = str(parsed.get("summary", dsp_diag["summary"]))
+    if base_cmp and base_cmp.get("modified_sample_fraction", 0.0) > 0 and status.lower() == "normal":
+        status = "Faulty"
+        if not hyps:
+            hyps = dsp_diag["fault_hypotheses"]
+        if not regions:
+            regions = dsp_diag["highlight_regions"]
+        summary = (
+            f"Signal differs from baseline across {base_cmp['modified_sample_fraction']*100:.1f}% of samples "
+            f"(RMS residual {base_cmp['residual_rms']:.4f}, std {base_cmp['baseline_std']} -> {base_cmp['current_std']})."
+        )
+
     out = {
-        "status": str(parsed.get("status", dsp_diag["status"])),
+        "status": status,
         "confidence": str(parsed.get("confidence", dsp_diag["confidence"])),
-        "summary": str(parsed.get("summary", dsp_diag["summary"])),
-        "fault_hypotheses": parsed.get("fault_hypotheses", dsp_diag["fault_hypotheses"]),
-        "highlight_regions": parsed.get("highlight_regions", dsp_diag["highlight_regions"]),
+        "summary": summary,
+        "fault_hypotheses": hyps or dsp_diag["fault_hypotheses"],
+        "highlight_regions": regions or dsp_diag["highlight_regions"],
         "recommended_transformation": rec_tx,
         "transformation_reason": str(
             parsed.get("transformation_reason", dsp_diag["transformation_reason"])

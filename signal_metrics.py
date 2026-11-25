@@ -261,10 +261,39 @@ def analyze_signal(
         "transformation_reason": tx_reason,
     }
     if baseline_values is not None and len(baseline_values) == len(y):
-        diff = y - np.asarray(baseline_values, dtype=float)
+        base = np.asarray(baseline_values, dtype=float)
+        diff = np.abs(y - base)
+        changed = diff > 1e-6
+        dev_intervals: List[Dict[str, Any]] = []
+        start_i = None
+        for idx, flag in enumerate(changed):
+            if flag and start_i is None:
+                start_i = idx
+            elif not flag and start_i is not None:
+                dev_intervals.append(
+                    {
+                        "start_time": round(float(t[start_i]), 4),
+                        "end_time": round(float(t[idx - 1]), 4),
+                        "max_deviation": round(float(np.max(diff[start_i:idx])), 4),
+                    }
+                )
+                start_i = None
+        if start_i is not None:
+            dev_intervals.append(
+                {
+                    "start_time": round(float(t[start_i]), 4),
+                    "end_time": round(float(t[-1]), 4),
+                    "max_deviation": round(float(np.max(diff[start_i:])), 4),
+                }
+            )
+
         report["baseline_comparison"] = {
-            "modified_sample_fraction": round(float(np.mean(np.abs(diff) > 1e-9)), 4),
-            "residual_rms": round(float(np.sqrt(np.mean(diff ** 2))), 6),
+            "modified_sample_fraction": round(float(np.mean(changed)), 4),
+            "residual_rms": round(float(np.sqrt(np.mean((y - base) ** 2))), 6),
+            "max_abs_deviation": round(float(np.max(diff)), 4) if len(diff) else 0.0,
+            "baseline_std": round(float(np.std(base)), 4) if len(base) else 0.0,
+            "current_std": stats["std"],
+            "deviation_intervals": dev_intervals[:10],
         }
     return report
 
@@ -337,16 +366,45 @@ def offline_diagnosis(
         hyps.append({"type": "Bias / Step", "start_time": round(st, 4), "end_time": round(en, 4), "reason": reason})
         regions.append({"start_time": round(st, 4), "end_time": round(en, 4), "label": "Step/Bias"})
 
+    base_cmp = rep.get("baseline_comparison")
+    if base_cmp and base_cmp.get("modified_sample_fraction", 0.0) > 0:
+        dev_ivs = base_cmp.get("deviation_intervals", [])
+        if not hyps:
+            for iv in dev_ivs:
+                hyps.append(
+                    {
+                        "type": "Waveform / Custom Deviation",
+                        "start_time": iv["start_time"],
+                        "end_time": iv["end_time"],
+                        "reason": (
+                            f"Signal differs from baseline (max deviation {iv['max_deviation']}, "
+                            f"RMS residual {base_cmp['residual_rms']:.4f}, std {base_cmp['baseline_std']} -> {base_cmp['current_std']})."
+                        ),
+                    }
+                )
+                regions.append(
+                    {
+                        "start_time": iv["start_time"],
+                        "end_time": iv["end_time"],
+                        "label": "Fault Region",
+                    }
+                )
+        elif not regions:
+            for iv in dev_ivs:
+                regions.append(
+                    {
+                        "start_time": iv["start_time"],
+                        "end_time": iv["end_time"],
+                        "label": "Fault Region",
+                    }
+                )
+
     if hyps:
         status = "Faulty"
         conf = "High"
         summary = f"Detected {len(hyps)} anomaly region(s): " + "; ".join(
             f"{h['type']} [{h['start_time']}s–{h['end_time']}s]" for h in hyps[:4]
         )
-    elif rep.get("baseline_comparison", {}).get("modified_sample_fraction", 0.0) > 0:
-        status = "Faulty"
-        conf = "Medium"
-        summary = "Signal deviates from baseline without sharp edges."
     else:
         status = "Normal"
         conf = "High"

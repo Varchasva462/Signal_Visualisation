@@ -67,6 +67,27 @@ class TestPhase2AI(unittest.TestCase):
         self.assertEqual(faulty["status"], "Faulty")
         self.assertTrue(len(faulty["highlight_regions"]) >= 1)
 
+        # Global smooth replacement (e.g. 2*sin(t) replacing sin(2*pi*t) over [0, 10])
+        inj_global, _, _, _ = apply_fault_sequence(
+            self.df,
+            [
+                {
+                    "fault_id": 1,
+                    "type": "Custom",
+                    "magnitude": 0.0,
+                    "custom_expression": "2*sin(t)",
+                    "start_time": 0.0,
+                    "end_time": 10.0,
+                    "active": True,
+                }
+            ],
+        )
+        glob_diag = offline_diagnosis(
+            self.t, inj_global["SensorValue"].to_numpy(), baseline_values=self.y
+        )
+        self.assertEqual(glob_diag["status"], "Faulty")
+        self.assertTrue(len(glob_diag["highlight_regions"]) >= 1)
+
     @patch("ai_client.urllib.request.urlopen")
     def test_check_gemini_connection_and_build_faults_with_self_repair(self, mock_urlopen):
         mock_urlopen.return_value = _FakeHTTPResponse(

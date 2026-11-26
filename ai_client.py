@@ -707,29 +707,40 @@ def diagnose_signal(
     if rec_tx not in VALID_TRANSFORMATIONS:
         rec_tx = dsp_diag["recommended_transformation"]
 
-    # Guard against LLM falsely reporting Normal when exact baseline comparison proves signal was modified
+    # Guard against LLM falsely reporting Normal when baseline was modified, or leaving highlights on Normal
     base_cmp = dsp_diag["signal_report"].get("baseline_comparison")
     status = str(parsed.get("status", dsp_diag["status"]))
-    hyps = parsed.get("fault_hypotheses") or []
-    regions = parsed.get("highlight_regions") or []
+    hyps = parsed.get("fault_hypotheses")
+    regions = parsed.get("highlight_regions")
     summary = str(parsed.get("summary", dsp_diag["summary"]))
-    if base_cmp and base_cmp.get("modified_sample_fraction", 0.0) > 0 and status.lower() == "normal":
+
+    if base_cmp is not None and base_cmp.get("modified_sample_fraction", 0.0) == 0.0:
+        status = "Normal"
+        hyps = []
+        regions = []
+    elif base_cmp and base_cmp.get("modified_sample_fraction", 0.0) > 0 and status.lower() == "normal":
         status = "Faulty"
-        if not hyps:
-            hyps = dsp_diag["fault_hypotheses"]
-        if not regions:
-            regions = dsp_diag["highlight_regions"]
+        hyps = dsp_diag["fault_hypotheses"]
+        regions = dsp_diag["highlight_regions"]
         summary = (
             f"Signal differs from baseline across {base_cmp['modified_sample_fraction']*100:.1f}% of samples "
             f"(RMS residual {base_cmp['residual_rms']:.4f}, std {base_cmp['baseline_std']} -> {base_cmp['current_std']})."
         )
+    elif status.lower() == "normal":
+        hyps = []
+        regions = []
+    else:
+        if hyps is None:
+            hyps = dsp_diag["fault_hypotheses"]
+        if regions is None:
+            regions = dsp_diag["highlight_regions"]
 
     out = {
         "status": status,
         "confidence": str(parsed.get("confidence", dsp_diag["confidence"])),
         "summary": summary,
-        "fault_hypotheses": hyps or dsp_diag["fault_hypotheses"],
-        "highlight_regions": regions or dsp_diag["highlight_regions"],
+        "fault_hypotheses": hyps,
+        "highlight_regions": regions,
         "recommended_transformation": rec_tx,
         "transformation_reason": str(
             parsed.get("transformation_reason", dsp_diag["transformation_reason"])

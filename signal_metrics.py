@@ -154,13 +154,21 @@ def detect_variance_changes(
     stds, bounds = [], []
     for start in range(0, n - win + 1, step):
         end = start + win
-        stds.append(float(np.std(values[start:end])))
+        y_seg = values[start:end]
+        t_seg = timestamps[start:end] - timestamps[start]
+        # Detrend local linear slope so smooth curves (thermal/discharge) do not trigger false Gain alerts
+        if np.ptp(t_seg) > 1e-9:
+            slope, intercept = np.polyfit(t_seg, y_seg, 1)
+            y_res = y_seg - (slope * t_seg + intercept)
+        else:
+            y_res = y_seg - np.mean(y_seg)
+        stds.append(float(np.std(y_res)))
         bounds.append((float(timestamps[start]), float(timestamps[end - 1])))
 
     if len(stds) < 3:
         return []
     med_std = float(np.median(stds))
-    if med_std < 1e-9:
+    if med_std < 1e-6:
         return []
 
     flagged = []
@@ -305,6 +313,19 @@ def offline_diagnosis(
 ) -> Dict[str, Any]:
     """Deterministic fallback diagnosis when no Gemini API key is provided."""
     rep = analyze_signal(timestamps, values, baseline_values=baseline_values)
+    base_cmp = rep.get("baseline_comparison")
+    if base_cmp is not None and base_cmp.get("modified_sample_fraction", 0.0) == 0.0:
+        return {
+            "status": "Normal",
+            "confidence": "High",
+            "summary": "Signal matches baseline identically; no faults active.",
+            "fault_hypotheses": [],
+            "highlight_regions": [],
+            "recommended_transformation": "Original Signal",
+            "transformation_reason": "No fault modifications relative to baseline.",
+            "signal_report": rep,
+        }
+
     hyps: List[Dict[str, Any]] = []
     regions: List[Dict[str, Any]] = []
 

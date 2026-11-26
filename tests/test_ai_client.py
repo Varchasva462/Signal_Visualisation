@@ -99,6 +99,46 @@ class TestPhase2AI(unittest.TestCase):
         self.assertEqual(glob_diag["status"], "Faulty")
         self.assertTrue(len(glob_diag["highlight_regions"]) >= 1)
 
+        # Smooth thermal curve with zero faults should be Normal with zero highlight regions even blind
+        t_therm = np.linspace(0.0, 60.0, 1000)
+        rng = np.random.default_rng(42)
+        y_therm = 24.0 + 4.5 * np.sin(2 * np.pi * t_therm / 60.0 - 0.5) + rng.normal(0.0, 0.08, 1000)
+        therm_blind = offline_diagnosis(t_therm, y_therm, baseline_values=None)
+        self.assertEqual(therm_blind["status"], "Normal")
+        self.assertEqual(therm_blind["highlight_regions"], [])
+
+    @patch("ai_client.urllib.request.urlopen")
+    def test_normal_diagnosis_never_renders_highlight_regions(self, mock_urlopen):
+        mock_urlopen.return_value = _FakeHTTPResponse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "status": "Normal",
+                                            "confidence": "High",
+                                            "summary": "Clean signal.",
+                                            "fault_hypotheses": [],
+                                            "highlight_regions": [],
+                                            "recommended_transformation": "Original Signal",
+                                            "transformation_reason": "Clean.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        res = diagnose_signal("AIzaFakeKey123", "gemini-3.0-flash", self.t, self.y, baseline_values=self.y)
+        self.assertEqual(res["status"], "Normal")
+        self.assertEqual(res["highlight_regions"], [])
+        self.assertEqual(res["fault_hypotheses"], [])
+
     @patch("ai_client.urllib.request.urlopen")
     def test_check_gemini_connection_and_build_faults_with_self_repair(self, mock_urlopen):
         mock_urlopen.return_value = _FakeHTTPResponse(

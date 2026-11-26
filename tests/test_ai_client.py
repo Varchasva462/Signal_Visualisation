@@ -12,8 +12,13 @@ import pandas as pd
 from ai_client import (
     build_faults_from_prompt,
     check_gemini_connection,
+    clear_gemini_api_key_from_env,
     diagnose_signal,
     extract_json_payload,
+    get_gemini_key_status,
+    load_gemini_api_key,
+    mask_api_key,
+    save_gemini_api_key_to_env,
 )
 from fault_engine import apply_fault_sequence
 from signal_metrics import offline_diagnosis
@@ -439,6 +444,37 @@ class TestPhase2AI(unittest.TestCase):
         )
         self.assertEqual(res["model_used"], "gemini-2.0-flash")
         self.assertEqual(res["faults"][0]["custom"], "2*sin(t)")
+
+    def test_env_api_key_save_load_mask_clear(self):
+        orig = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                env_file = os.path.join(tmp, ".env")
+                self.assertEqual(mask_api_key("AIzaSyDemoKey1234"), "****1234")
+                self.assertFalse(get_gemini_key_status(env_path=env_file)["configured"])
+
+                saved = save_gemini_api_key_to_env(
+                    "AIzaSyDemoKey9876", env_path=env_file, persist_os_env=False
+                )
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["masked"], "****9876")
+                self.assertEqual(load_gemini_api_key(env_path=env_file), "AIzaSyDemoKey9876")
+
+                # Clear process env and confirm it reloads from .env file cleanly
+                os.environ.pop("GEMINI_API_KEY", None)
+                self.assertEqual(load_gemini_api_key(env_path=env_file), "AIzaSyDemoKey9876")
+                st = get_gemini_key_status(env_path=env_file)
+                self.assertTrue(st["configured"])
+                self.assertEqual(st["masked"], "****9876")
+
+                clear_gemini_api_key_from_env(env_path=env_file, clear_os_env=False)
+                self.assertFalse(os.path.exists(env_file))
+                self.assertEqual(load_gemini_api_key(env_path=env_file), "")
+        finally:
+            if orig is not None:
+                os.environ["GEMINI_API_KEY"] = orig
+            else:
+                os.environ.pop("GEMINI_API_KEY", None)
 
 
 if __name__ == "__main__":

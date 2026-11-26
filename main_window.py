@@ -29,7 +29,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ai_client import DEFAULT_GEMINI_MODELS, GeminiWorker
+from ai_client import (
+    DEFAULT_GEMINI_MODELS,
+    GeminiWorker,
+    clear_gemini_api_key_from_env,
+    get_gemini_key_status,
+    load_gemini_api_key,
+    save_gemini_api_key_to_env,
+)
 from csv_mapper import build_standardized_dataframe, inspect_csv
 from fault_engine import apply_fault_sequence, build_ground_truth_metadata
 from styles import APP_STYLESHEET, apply_light_palette
@@ -181,7 +188,7 @@ class FaultInjectorGUI(QMainWindow):
         line1.setFrameShape(QFrame.Shape.HLine)
         line1.setStyleSheet("color: #e2e8f0; margin-top: 2px; margin-bottom: 2px;")
 
-        self.btn_load = QPushButton("📂 Load CSV Data")
+        self.btn_load = QPushButton("Load CSV Data")
         self.btn_load.setStyleSheet("background-color: #2563eb; font-size: 13px;")
         self.btn_load.clicked.connect(self.load_csv)
 
@@ -203,17 +210,17 @@ class FaultInjectorGUI(QMainWindow):
 
         action_layout = QHBoxLayout()
         action_layout.setSpacing(6)
-        self.btn_add_fault = QPushButton("➕ Add Fault")
+        self.btn_add_fault = QPushButton("+ Add Fault")
         self.btn_add_fault.setMinimumWidth(0)
         self.btn_add_fault.setStyleSheet("background-color: #2563eb;")
         self.btn_add_fault.clicked.connect(self.add_fault_block)
 
-        self.btn_export = QPushButton("📥 Export CSV")
+        self.btn_export = QPushButton("Export CSV")
         self.btn_export.setMinimumWidth(0)
         self.btn_export.setStyleSheet("background-color: #16a34a;")
         self.btn_export.clicked.connect(self.export_csv)
 
-        self.btn_export_blind = QPushButton("📷 Blind PNG")
+        self.btn_export_blind = QPushButton("Blind PNG")
         self.btn_export_blind.setMinimumWidth(0)
         self.btn_export_blind.setStyleSheet("background-color: #0d9488;")
         self.btn_export_blind.clicked.connect(self.export_blind_test_sample)
@@ -296,7 +303,7 @@ class FaultInjectorGUI(QMainWindow):
         tools_layout.addWidget(self.math_pad)
         tools_layout.addLayout(options_layout)
 
-        self.left_tabs.addTab(tab, "⚡ Faults && Data")
+        self.left_tabs.addTab(tab, "Faults && Data")
 
     def _make_card(self, title: str):
         card = QFrame()
@@ -328,7 +335,7 @@ class FaultInjectorGUI(QMainWindow):
         lyt.setSpacing(8)
         lyt.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        # Card 1: Gemini API Setup
+        # Card 1: Gemini API Setup (Environment Variable Managed)
         c_api, api_lyt = self._make_card("1. Google Gemini API Setup")
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
@@ -344,19 +351,30 @@ class FaultInjectorGUI(QMainWindow):
         model_row.addWidget(self.btn_test_gemini)
         api_lyt.addLayout(model_row)
 
+        self.lbl_key_status = QLabel("Key Status: Checking...")
+        self.lbl_key_status.setStyleSheet(
+            "text-transform: none; font-size: 11px; font-weight: 700; margin-top: 0px;"
+        )
+        api_lyt.addWidget(self.lbl_key_status)
+
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
-        self.input_api_key = QLineEdit(os.environ.get("GEMINI_API_KEY", ""))
+        self.input_api_key = QLineEdit()
         self.input_api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.input_api_key.setMinimumWidth(0)
-        self.input_api_key.setPlaceholderText("Paste Gemini API Key (AIza...)")
+        self.input_api_key.setPlaceholderText("Paste Gemini API key and click Save to Env")
 
-        self.btn_toggle_key = QPushButton("Show")
-        self.btn_toggle_key.setCheckable(True)
-        self.btn_toggle_key.setStyleSheet("background-color: #475569; padding: 6px 10px;")
-        self.btn_toggle_key.toggled.connect(self._toggle_api_key_visibility)
+        self.btn_save_env = QPushButton("Save to Env")
+        self.btn_save_env.setStyleSheet("background-color: #16a34a; padding: 6px 10px;")
+        self.btn_save_env.clicked.connect(self.save_api_key_to_env)
+
+        self.btn_clear_env = QPushButton("Clear Key")
+        self.btn_clear_env.setStyleSheet("background-color: #475569; padding: 6px 10px;")
+        self.btn_clear_env.clicked.connect(self.clear_api_key_from_env)
+
         key_row.addWidget(self.input_api_key, stretch=1)
-        key_row.addWidget(self.btn_toggle_key)
+        key_row.addWidget(self.btn_save_env)
+        key_row.addWidget(self.btn_clear_env)
         api_lyt.addLayout(key_row)
 
         self.chk_attach_png = QCheckBox("Attach Blind PNG (Multimodal Vision + DSP)")
@@ -375,7 +393,7 @@ class FaultInjectorGUI(QMainWindow):
 
         b_row = QHBoxLayout()
         b_row.setSpacing(6)
-        self.btn_build_faults = QPushButton("✨ Build Faults")
+        self.btn_build_faults = QPushButton("Build Faults")
         self.btn_build_faults.setStyleSheet("background-color: #7c3aed;")
         self.btn_build_faults.clicked.connect(self.build_faults_with_gemini)
 
@@ -395,7 +413,7 @@ class FaultInjectorGUI(QMainWindow):
 
         d_row = QHBoxLayout()
         d_row.setSpacing(6)
-        self.btn_diagnose = QPushButton("🔍 Diagnose && Highlight")
+        self.btn_diagnose = QPushButton("Diagnose && Highlight")
         self.btn_diagnose.setMinimumWidth(0)
         self.btn_diagnose.setStyleSheet("background-color: #ea580c;")
         self.btn_diagnose.clicked.connect(self.diagnose_current_signal)
@@ -418,10 +436,10 @@ class FaultInjectorGUI(QMainWindow):
         self.txt_ai_console = SmartConsoleTextEdit()
         self.txt_ai_console.setObjectName("aiConsole")
         self.txt_ai_console.setReadOnly(True)
-        self.txt_ai_console.setFixedHeight(200)
+        self.txt_ai_console.setFixedHeight(195)
         self.txt_ai_console.setPlainText(
             "Gemini AI tab ready.\n"
-            "1) Paste your Google Gemini API key and click 'Test Connection'.\n"
+            "1) Paste your Gemini API key and click 'Save to Env' (stored hidden in GEMINI_API_KEY / .env).\n"
             "2) Load a CSV, then build faults or diagnose signals."
         )
         diag_lyt.addWidget(self.txt_ai_console)
@@ -431,13 +449,47 @@ class FaultInjectorGUI(QMainWindow):
         outer = QVBoxLayout(tab)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self.ai_scroll)
-        self.left_tabs.addTab(tab, "✨ Gemini AI")
+        self.left_tabs.addTab(tab, "Gemini AI")
+        self._refresh_key_status()
 
-    def _toggle_api_key_visibility(self, checked: bool):
-        self.input_api_key.setEchoMode(
-            QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+    def _refresh_key_status(self):
+        status = get_gemini_key_status()
+        if status["configured"]:
+            self.lbl_key_status.setText(
+                f"Key Status: Loaded from {status['source']} ({status['masked']})"
+            )
+            self.lbl_key_status.setStyleSheet(
+                "text-transform: none; font-size: 11px; font-weight: 700; color: #15803d; margin-top: 0px;"
+            )
+            self.input_api_key.setPlaceholderText("Saved securely in env (paste only to replace)")
+        else:
+            self.lbl_key_status.setText("Key Status: Not configured (paste key & click Save to Env)")
+            self.lbl_key_status.setStyleSheet(
+                "text-transform: none; font-size: 11px; font-weight: 700; color: #b45309; margin-top: 0px;"
+            )
+            self.input_api_key.setPlaceholderText("Paste Gemini API key and click Save to Env")
+
+    def save_api_key_to_env(self):
+        raw_key = self.input_api_key.text().strip()
+        if not raw_key:
+            QMessageBox.warning(
+                self, "No Key Entered", "Paste your Gemini API key into the box first, then click Save to Env."
+            )
+            return
+        res = save_gemini_api_key_to_env(raw_key)
+        self.input_api_key.clear()
+        self._refresh_key_status()
+        os_msg = " + Windows User Env" if res["os_persisted"] else ""
+        self.txt_ai_console.setPlainText(
+            f"Saved GEMINI_API_KEY ({res['masked']}) to process env + .env{os_msg}.\n"
+            "The raw key is now cleared from the UI input box and hidden from Git."
         )
-        self.btn_toggle_key.setText("Hide" if checked else "Show")
+
+    def clear_api_key_from_env(self):
+        clear_gemini_api_key_from_env()
+        self.input_api_key.clear()
+        self._refresh_key_status()
+        self.txt_ai_console.setPlainText("Cleared GEMINI_API_KEY from environment and .env.")
 
     def insert_math(self, text):
         widget = QApplication.focusWidget()
@@ -808,7 +860,7 @@ class FaultInjectorGUI(QMainWindow):
     def diagnose_current_signal(self):
         if self.df is None:
             return
-        api_key = self.input_api_key.text().strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        api_key = load_gemini_api_key(self.input_api_key.text())
         target_df = (
             self.injected_df
             if (self.master_mask is not None and self.master_mask.any())

@@ -120,22 +120,22 @@ class FaultBlock(QFrame):
         action_layout = QHBoxLayout()
         action_layout.setSpacing(4)
 
-        self.btn_inject = QPushButton("⚡ Inject")
+        self.btn_inject = QPushButton("Inject")
         self.btn_inject.setMinimumWidth(0)
         self.btn_inject.setStyleSheet("background-color: #ea580c; font-size: 11px; padding: 4px;")
         self.btn_inject.clicked.connect(self.inject_fault)
 
-        self.btn_remove = QPushButton("✖ Remove")
+        self.btn_remove = QPushButton("Remove")
         self.btn_remove.setMinimumWidth(0)
         self.btn_remove.setStyleSheet("background-color: #ef4444; font-size: 11px; padding: 4px;")
         self.btn_remove.clicked.connect(lambda: self.remove_callback(self))
 
-        self.btn_undo = QPushButton("↶ Undo")
+        self.btn_undo = QPushButton("Undo")
         self.btn_undo.setMinimumWidth(0)
         self.btn_undo.setStyleSheet("background-color: #475569; font-size: 11px; padding: 4px;")
         self.btn_undo.clicked.connect(self.undo)
 
-        self.btn_redo = QPushButton("↷ Redo")
+        self.btn_redo = QPushButton("Redo")
         self.btn_redo.setMinimumWidth(0)
         self.btn_redo.setStyleSheet("background-color: #475569; font-size: 11px; padding: 4px;")
         self.btn_redo.clicked.connect(self.redo)

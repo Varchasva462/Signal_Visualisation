@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -13,6 +14,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from fault_engine import SAFE_MATH_DICT, validate_custom_expression
 from signal_metrics import offline_diagnosis
 
+ENV_VAR_NAME = "GEMINI_API_KEY"
+_PLACEHOLDER_KEY = "your_gemini_api_key_here"
 DEFAULT_GEMINI_MODELS = [
     "gemini-3.0-flash",
     "gemini-2.5-flash",
@@ -26,6 +29,155 @@ VALID_TRANSFORMATIONS = (
     "Log(|X|)",
     "Derivative (dy/dx)",
 )
+
+
+def _default_env_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+
+def mask_api_key(key: str) -> str:
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return "Not configured"
+    if len(cleaned) <= 6:
+        return "****"
+    return f"****{cleaned[-4:]}"
+
+
+def _read_key_from_dotenv(env_path: Optional[str] = None) -> str:
+    path = env_path or _default_env_path()
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                if k.strip() == ENV_VAR_NAME:
+                    val = v.strip().strip('"').strip("'")
+                    if val and val != _PLACEHOLDER_KEY:
+                        return val
+    except OSError:
+        return ""
+    return ""
+
+
+def load_gemini_api_key(explicit_key: str = "", env_path: Optional[str] = None) -> str:
+    """Resolve Gemini API key from explicit input, process environment, or local .env file."""
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    env_val = os.environ.get(ENV_VAR_NAME, "").strip()
+    if env_val and env_val != _PLACEHOLDER_KEY:
+        return env_val
+    dotenv_val = _read_key_from_dotenv(env_path)
+    if dotenv_val:
+        os.environ[ENV_VAR_NAME] = dotenv_val
+        return dotenv_val
+    return ""
+
+
+def get_gemini_key_status(env_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return non-sensitive status of GEMINI_API_KEY without exposing the raw secret."""
+    env_val = os.environ.get(ENV_VAR_NAME, "").strip()
+    if env_val and env_val != _PLACEHOLDER_KEY:
+        return {
+            "configured": True,
+            "source": "Environment Variable",
+            "masked": mask_api_key(env_val),
+        }
+    dotenv_val = _read_key_from_dotenv(env_path)
+    if dotenv_val:
+        os.environ[ENV_VAR_NAME] = dotenv_val
+        return {
+            "configured": True,
+            "source": ".env File",
+            "masked": mask_api_key(dotenv_val),
+        }
+    return {"configured": False, "source": "None", "masked": "Not configured"}
+
+
+def _set_windows_user_env(name: str, value: Optional[str]) -> bool:
+    """Persist or delete a User Environment Variable in HKCU\\Environment on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if value is None:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+        # Notify Explorer/new processes with short 500ms timeout
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 500, None)
+        return True
+    except Exception:
+        return False
+
+
+def save_gemini_api_key_to_env(
+    api_key: str,
+    env_path: Optional[str] = None,
+    persist_os_env: bool = True,
+) -> Dict[str, Any]:
+    """Store Gemini API key in os.environ, local gitignored .env, and Windows User Env."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        raise ValueError("Paste a non-empty Gemini API key before saving.")
+
+    os.environ[ENV_VAR_NAME] = cleaned
+    path = env_path or _default_env_path()
+    lines: List[str] = []
+    replaced = False
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip().startswith(f"{ENV_VAR_NAME}="):
+                    lines.append(f"{ENV_VAR_NAME}={cleaned}\n")
+                    replaced = True
+                else:
+                    lines.append(line if line.endswith("\n") else line + "\n")
+    if not replaced:
+        lines.append(f"{ENV_VAR_NAME}={cleaned}\n")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+    os_saved = _set_windows_user_env(ENV_VAR_NAME, cleaned) if persist_os_env else False
+    return {
+        "ok": True,
+        "masked": mask_api_key(cleaned),
+        "env_file": path,
+        "os_persisted": os_saved,
+    }
+
+
+def clear_gemini_api_key_from_env(
+    env_path: Optional[str] = None,
+    clear_os_env: bool = True,
+) -> Dict[str, Any]:
+    """Remove GEMINI_API_KEY from process env, local .env file, and Windows User Env."""
+    os.environ.pop(ENV_VAR_NAME, None)
+    path = env_path or _default_env_path()
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            kept = [line for line in f if not line.strip().startswith(f"{ENV_VAR_NAME}=")]
+        if kept:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(kept)
+        else:
+            os.remove(path)
+
+    os_cleared = _set_windows_user_env(ENV_VAR_NAME, None) if clear_os_env else False
+    return {"ok": True, "os_cleared": os_cleared}
 
 
 def _http_json(
@@ -94,11 +246,11 @@ def list_available_gemini_models(api_key: str) -> List[str]:
 
 def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Dict[str, Any]:
     """Verify Gemini API key and list available generateContent models."""
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    key = load_gemini_api_key(api_key)
     if not key:
         return {
             "ok": False,
-            "message": "No Gemini API key entered. Paste your key (AIza...) or set GEMINI_API_KEY.",
+            "message": "No Gemini API key configured. Paste your key and click 'Save to Env' (or set GEMINI_API_KEY).",
         }
 
     models = list_available_gemini_models(key)
@@ -134,7 +286,7 @@ def call_gemini(
 
     Returns (response_text, optional_note, model_actually_used).
     """
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    key = load_gemini_api_key(api_key)
     if not key:
         raise ValueError("Gemini API key is required.")
 
@@ -279,10 +431,10 @@ def build_faults_from_prompt(
     amp_scale: float,
 ) -> Dict[str, Any]:
     """Use Gemini API to translate any plain-English or math prompt into validated FaultBlocks."""
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    key = load_gemini_api_key(api_key)
     if not key:
         raise ValueError(
-            "Enter your Google Gemini API key first to convert plain-English prompts into faults."
+            "Configure GEMINI_API_KEY first (paste key and click 'Save to Env') to convert prompts into faults."
         )
 
     allowed_funcs = ", ".join(sorted(k for k in SAFE_MATH_DICT.keys()))
@@ -338,9 +490,9 @@ def diagnose_signal(
 ) -> Dict[str, Any]:
     """Run deterministic signal metrics and diagnose with Gemini (or offline DSP if no key)."""
     dsp_diag = offline_diagnosis(timestamps, values, baseline_values=baseline_values)
-    key = api_key.strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+    key = load_gemini_api_key(api_key)
     if not key:
-        dsp_diag["provider"] = "Offline DSP Fallback (no Gemini API key)"
+        dsp_diag["provider"] = "Offline DSP Fallback (no GEMINI_API_KEY configured)"
         return dsp_diag
 
     system_prompt = (

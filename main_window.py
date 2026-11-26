@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 import json
 import os
+import random
 import tempfile
 from typing import Any, Dict, List, Optional
 
@@ -41,8 +43,10 @@ from ai_client import (
 )
 from csv_mapper import build_standardized_dataframe, inspect_csv
 from fault_engine import apply_fault_sequence, build_ground_truth_metadata
+from signal_metrics import _ensure_uniform_grid, offline_diagnosis
 from styles import APP_STYLESHEET, apply_light_palette
 from widgets import (
+    BatchDatasetDialog,
     CSVColumnMapperDialog,
     FaultBlock,
     NoScrollComboBox,
@@ -163,6 +167,7 @@ class FaultInjectorGUI(QMainWindow):
         self._retired_workers: List[GeminiWorker] = []
         self._temp_blind_png: Optional[str] = None
         self._last_recommended_tx: Optional[str] = None
+        self._last_diagnosis: Optional[Dict[str, Any]] = None
 
         self.set_controls_enabled(False)
 
@@ -232,6 +237,21 @@ class FaultInjectorGUI(QMainWindow):
         action_layout.addWidget(self.btn_export, stretch=1)
         action_layout.addWidget(self.btn_export_blind, stretch=1)
 
+        recipe_layout = QHBoxLayout()
+        recipe_layout.setSpacing(6)
+        self.btn_save_recipe = QPushButton("Save Recipe")
+        self.btn_save_recipe.setMinimumWidth(0)
+        self.btn_save_recipe.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
+        self.btn_save_recipe.clicked.connect(self.save_fault_recipe)
+
+        self.btn_load_recipe = QPushButton("Load Recipe")
+        self.btn_load_recipe.setMinimumWidth(0)
+        self.btn_load_recipe.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
+        self.btn_load_recipe.clicked.connect(self.load_fault_recipe)
+
+        recipe_layout.addWidget(self.btn_save_recipe, stretch=1)
+        recipe_layout.addWidget(self.btn_load_recipe, stretch=1)
+
         self.math_pad = QWidget()
         math_layout = QGridLayout(self.math_pad)
         math_layout.setContentsMargins(0, 0, 0, 0)
@@ -281,7 +301,14 @@ class FaultInjectorGUI(QMainWindow):
         self.combo_math = NoScrollComboBox()
         self.combo_math.setMinimumWidth(0)
         self.combo_math.addItems(
-            ["Original Signal", "Log(|Y|)", "Log(|X|)", "Derivative (dy/dx)"]
+            [
+                "Original Signal",
+                "Residual (Injected - Base)",
+                "FFT Spectrum (Hz)",
+                "Log(|Y|)",
+                "Log(|X|)",
+                "Derivative (dy/dx)",
+            ]
         )
         self.combo_math.currentIndexChanged.connect(self.plot_data)
 
@@ -302,6 +329,7 @@ class FaultInjectorGUI(QMainWindow):
         tools_layout.addWidget(self.btn_load)
         tools_layout.addWidget(self.scroll_area, stretch=1)
         tools_layout.addLayout(action_layout)
+        tools_layout.addLayout(recipe_layout)
         tools_layout.addWidget(QLabel("Global Math Pad (Custom Faults):"))
         tools_layout.addWidget(self.math_pad)
         tools_layout.addLayout(options_layout)
@@ -478,6 +506,45 @@ class FaultInjectorGUI(QMainWindow):
         diag_lyt.addWidget(self.txt_ai_console)
         lyt.addWidget(c_diag)
 
+        # Card 4: Dataset, Evaluation & Reports
+        c_eval, eval_lyt = self._make_card("4. Dataset, Evaluation & Reports")
+        ds_row = QHBoxLayout()
+        ds_row.setSpacing(6)
+        self.btn_batch_dataset = QPushButton("Batch Dataset")
+        self.btn_batch_dataset.setMinimumWidth(0)
+        self.btn_batch_dataset.setStyleSheet("background-color: #0f172a;")
+        self.btn_batch_dataset.clicked.connect(self.open_batch_dataset_export)
+
+        self.btn_export_report = QPushButton("Export Report")
+        self.btn_export_report.setMinimumWidth(0)
+        self.btn_export_report.setStyleSheet("background-color: #0d9488;")
+        self.btn_export_report.clicked.connect(self.export_diagnosis_report)
+
+        ds_row.addWidget(self.btn_batch_dataset, stretch=1)
+        ds_row.addWidget(self.btn_export_report, stretch=1)
+        eval_lyt.addLayout(ds_row)
+
+        ev_row = QHBoxLayout()
+        ev_row.setSpacing(6)
+        self.combo_eval_mode = NoScrollComboBox()
+        self.combo_eval_mode.setMinimumWidth(0)
+        self.combo_eval_mode.addItems(
+            [
+                "Hybrid (DSP + PNG)",
+                "DSP Only (Offline)",
+                "Vision Only (PNG)",
+                "Compare All 3 (Ablation)",
+            ]
+        )
+        self.btn_evaluate_dataset = QPushButton("Evaluate Dataset")
+        self.btn_evaluate_dataset.setMinimumWidth(0)
+        self.btn_evaluate_dataset.setStyleSheet("background-color: #4f46e5;")
+        self.btn_evaluate_dataset.clicked.connect(self.evaluate_dataset_directory)
+        ev_row.addWidget(self.combo_eval_mode, stretch=1)
+        ev_row.addWidget(self.btn_evaluate_dataset, stretch=1)
+        eval_lyt.addLayout(ev_row)
+        lyt.addWidget(c_eval)
+
         self.ai_scroll.setWidget(self.ai_scroll_content)
         outer = QVBoxLayout(tab)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -545,11 +612,15 @@ class FaultInjectorGUI(QMainWindow):
             self.btn_add_fault,
             self.btn_export,
             self.btn_export_blind,
+            self.btn_save_recipe,
+            self.btn_load_recipe,
             self.combo_plot_options,
             self.combo_math,
             self.btn_build_faults,
             self.btn_diagnose,
             self.btn_clear_highlights,
+            self.btn_batch_dataset,
+            self.btn_export_report,
         ):
             btn.setEnabled(state)
 
@@ -567,6 +638,9 @@ class FaultInjectorGUI(QMainWindow):
         self.btn_test_gemini.setEnabled(not busy)
         self.btn_build_faults.setEnabled(has_data and not busy)
         self.btn_diagnose.setEnabled(has_data and not busy)
+        self.btn_batch_dataset.setEnabled(has_data and not busy)
+        self.btn_export_report.setEnabled(has_data and not busy)
+        self.btn_evaluate_dataset.setEnabled(not busy)
         self.btn_cancel_ai.setEnabled(busy)
 
     def handle_plot_options(self, index):
@@ -678,10 +752,32 @@ class FaultInjectorGUI(QMainWindow):
         self.renumber_faults()
         self.apply_faults()
 
-    def _transform_xy(self, x_arr: np.ndarray, y_arr: np.ndarray, math_op: str):
+    def _transform_xy(
+        self,
+        x_arr: np.ndarray,
+        y_arr: np.ndarray,
+        math_op: str,
+        base_y_arr: Optional[np.ndarray] = None,
+    ):
         px = x_arr.copy()
         py = y_arr.copy()
-        if math_op == "Log(|Y|)":
+        if math_op == "Residual (Injected - Base)":
+            if base_y_arr is not None and len(base_y_arr) == len(py):
+                py = py - base_y_arr
+            else:
+                py = np.zeros_like(py, dtype=float)
+        elif math_op == "FFT Spectrum (Hz)":
+            ux, uy = _ensure_uniform_grid(px, py)
+            if len(ux) >= 4 and ux[-1] > ux[0]:
+                dt = float(np.median(np.diff(ux)))
+                if dt > 0:
+                    centered = uy - float(np.mean(uy))
+                    freqs = np.fft.rfftfreq(len(centered), d=dt)
+                    amps = (2.0 / len(centered)) * np.abs(np.fft.rfft(centered))
+                    if len(amps) > 0:
+                        amps[0] *= 0.5
+                    return freqs, amps
+        elif math_op == "Log(|Y|)":
             py = np.log10(np.abs(py) + 1e-9)
         elif math_op == "Log(|X|)":
             px = np.log10(np.abs(px) + 1e-9)
@@ -693,10 +789,23 @@ class FaultInjectorGUI(QMainWindow):
         if self.df is None:
             return
         math_op = self.combo_math.currentText()
+        if math_op == "FFT Spectrum (Hz)":
+            self.graph_widget.setLabel("bottom", "Frequency (Hz)")
+            self.graph_widget.setLabel("left", "Amplitude")
+        elif math_op == "Residual (Injected - Base)":
+            self.graph_widget.setLabel("bottom", "Time")
+            self.graph_widget.setLabel("left", "Residual (Injected - Base)")
+        elif math_op == "Derivative (dy/dx)":
+            self.graph_widget.setLabel("bottom", "Time")
+            self.graph_widget.setLabel("left", "dy / dx")
+        else:
+            self.graph_widget.setLabel("bottom", "Time / Transformed X")
+            self.graph_widget.setLabel("left", "Sensor Value")
+
+        base_x = self.df["Timestamp"].to_numpy(dtype=float)
+        base_y = self.df["SensorValue"].to_numpy(dtype=float)
         self.plot_x, self.plot_y = self._transform_xy(
-            self.df["Timestamp"].to_numpy(dtype=float),
-            self.df["SensorValue"].to_numpy(dtype=float),
-            math_op,
+            base_x, base_y, math_op, base_y_arr=base_y
         )
         self.base_curve.setData(self.plot_x, self.plot_y)
 
@@ -705,16 +814,22 @@ class FaultInjectorGUI(QMainWindow):
                 self.injected_df["Timestamp"].to_numpy(dtype=float),
                 self.injected_df["SensorValue"].to_numpy(dtype=float),
                 math_op,
+                base_y_arr=base_y,
             )
 
-            self.expanded_mask = self.master_mask.copy()
-            if len(self.expanded_mask) > 1:
-                self.expanded_mask[:-1] |= self.master_mask[1:]
-                self.expanded_mask[1:] |= self.master_mask[:-1]
+            if math_op == "FFT Spectrum (Hz)":
+                self.expanded_mask = None
+                self.inj_curve.setData(self.plot_inj_x, self.plot_inj_y)
+                self.inj_curve.setVisible(True)
+            else:
+                self.expanded_mask = self.master_mask.copy()
+                if len(self.expanded_mask) > 1:
+                    self.expanded_mask[:-1] |= self.master_mask[1:]
+                    self.expanded_mask[1:] |= self.master_mask[:-1]
 
-            visual_inj_y = np.where(self.expanded_mask, self.plot_inj_y, np.nan)
-            self.inj_curve.setData(self.plot_inj_x, visual_inj_y)
-            self.inj_curve.setVisible(True)
+                visual_inj_y = np.where(self.expanded_mask, self.plot_inj_y, np.nan)
+                self.inj_curve.setData(self.plot_inj_x, visual_inj_y)
+                self.inj_curve.setVisible(True)
         else:
             self.plot_inj_x = None
             self.plot_inj_y = None
@@ -774,6 +889,7 @@ class FaultInjectorGUI(QMainWindow):
             target_df["Timestamp"].to_numpy(dtype=float),
             target_df["SensorValue"].to_numpy(dtype=float),
             math_op,
+            base_y_arr=self.df["SensorValue"].to_numpy(dtype=float),
         )
 
         plot_item = self.graph_widget.getPlotItem()
@@ -850,11 +966,403 @@ class FaultInjectorGUI(QMainWindow):
             f"Saved:\n• {png_path}\n• {csv_path}\n• {gt_path}",
         )
 
-    def _start_worker(self, task_name: str, payload: Dict[str, Any]):
-        if self._active_worker is not None and self._active_worker.isRunning():
-            QMessageBox.information(self, "Gemini Busy", "Please wait for the current AI call to finish.")
+    def save_fault_recipe(self):
+        if self.df is None:
             return
-        self._set_ai_busy(True)
+        base_name = os.path.splitext(self.current_filename)[0] or "faults"
+        default_path = os.path.join(self.current_file_dir, f"{base_name}.faults.json")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Fault Recipe",
+            default_path,
+            "Fault Recipe Files (*.faults.json);;JSON Files (*.json)",
+        )
+        if file_path:
+            if not file_path.lower().endswith(".json"):
+                file_path += ".faults.json"
+            self.save_fault_recipe_to_path(file_path)
+            QMessageBox.information(self, "Recipe Saved", f"Saved fault recipe to:\n{file_path}")
+
+    def save_fault_recipe_to_path(self, file_path: str) -> str:
+        if self.df is None:
+            raise ValueError("No signal loaded.")
+        payload = {
+            "source_file": self.current_filename,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "faults": [block.to_spec() for block in self.fault_blocks],
+        }
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        return file_path
+
+    def load_fault_recipe(self):
+        if self.df is None:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Fault Recipe",
+            self.current_file_dir,
+            "Fault Recipe Files (*.faults.json *.json)",
+        )
+        if file_path:
+            try:
+                count = self.load_fault_recipe_from_path(file_path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Recipe Load Error", f"Failed to load recipe:\n{exc}")
+                return
+            QMessageBox.information(
+                self, "Recipe Loaded", f"Loaded {count} fault block(s) from:\n{file_path}"
+            )
+
+    def load_fault_recipe_from_path(self, file_path: str) -> int:
+        if self.df is None:
+            raise ValueError("Load a CSV signal before loading a fault recipe.")
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        faults = data.get("faults") if isinstance(data, dict) else data
+        if not isinstance(faults, list):
+            raise ValueError("Recipe JSON must contain a 'faults' list.")
+
+        min_t = float(self.df["Timestamp"].min())
+        max_t = float(self.df["Timestamp"].max())
+        self.clear_all_fault_blocks(replot=False)
+
+        loaded = 0
+        for item in faults:
+            if not isinstance(item, dict):
+                continue
+            block = self.add_fault_block()
+            if block is None:
+                continue
+            f_type = str(item.get("type", "Bias"))
+            mag = float(item.get("magnitude", 1.0))
+            st = max(min_t, min(max_t, float(item.get("start_time", min_t))))
+            en = max(min_t, min(max_t, float(item.get("end_time", max_t))))
+            if st > en:
+                st, en = en, st
+            expr = str(item.get("custom_expression", ""))
+            active = bool(item.get("active", True))
+            block.set_parameters(
+                f_type, mag, st, en, custom_expr=expr, active=active, record_history=True
+            )
+            loaded += 1
+
+        self.apply_faults()
+        return loaded
+
+    def open_batch_dataset_export(self):
+        if self.df is None:
+            QMessageBox.information(self, "No Signal", "Load a CSV file before generating a dataset.")
+            return
+        base_name = os.path.splitext(self.current_filename)[0] or "signal"
+        default_dir = os.path.join(self.current_file_dir, f"{base_name}_dataset")
+        dlg = BatchDatasetDialog(default_dir, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        cfg = dlg.get_config()
+        if not cfg.get("output_dir"):
+            QMessageBox.warning(self, "Invalid Folder", "Please select a valid output folder.")
+            return
+        try:
+            summary = self.run_batch_dataset_export(cfg)
+        except Exception as exc:
+            QMessageBox.critical(self, "Batch Generation Failed", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Batch Dataset Generated",
+            f"Generated {summary['num_samples']} samples ({summary['healthy_count']} healthy, "
+            f"{summary['faulty_count']} faulty) in:\n{summary['output_dir']}",
+        )
+
+    def run_batch_dataset_export(self, cfg: Dict[str, Any], seed: int = 42) -> Dict[str, Any]:
+        if self.df is None:
+            raise ValueError("No signal loaded.")
+        out_dir = cfg["output_dir"]
+        os.makedirs(out_dir, exist_ok=True)
+
+        num_samples = max(1, int(cfg.get("num_samples", 10)))
+        healthy_frac = max(0.0, min(0.9, float(cfg.get("healthy_fraction", 0.25))))
+        max_faults = max(1, int(cfg.get("max_faults", 2)))
+        fault_types = list(cfg.get("fault_types") or ["Bias", "Gain", "Drift", "Stuck"])
+
+        base_t = self.df["Timestamp"].to_numpy(dtype=float)
+        base_y = self.df["SensorValue"].to_numpy(dtype=float)
+        min_t, max_t = float(np.min(base_t)), float(np.max(base_t))
+        span_t = max(max_t - min_t, 1e-3)
+        val_std = max(float(np.std(base_y)), 0.5)
+        val_med = float(np.median(base_y))
+
+        rng = random.Random(seed)
+        num_healthy = min(num_samples, int(round(num_samples * healthy_frac)))
+        is_healthy_flags = [True] * num_healthy + [False] * (num_samples - num_healthy)
+        rng.shuffle(is_healthy_flags)
+
+        # Preserve live GUI fault blocks and transform selection across headless batch rendering
+        saved_specs = [b.to_spec() for b in self.fault_blocks]
+        saved_injected = self.injected_df.copy() if self.injected_df is not None else self.df.copy()
+        saved_active_faults = self.active_faults.copy() if self.active_faults is not None else None
+        saved_mask = self.master_mask.copy() if self.master_mask is not None else None
+        saved_math_idx = self.combo_math.currentIndex()
+
+        healthy_count = 0
+        faulty_count = 0
+        manifest: List[Dict[str, Any]] = []
+
+        try:
+            self.combo_math.blockSignals(True)
+            self.combo_math.setCurrentIndex(0)
+            self.combo_math.blockSignals(False)
+
+            for idx, is_healthy in enumerate(is_healthy_flags, start=1):
+                prefix = f"sample_{idx:04d}"
+                specs: List[Dict[str, Any]] = []
+                if not is_healthy:
+                    k_faults = rng.randint(1, max_faults)
+                    for f_idx in range(1, k_faults + 1):
+                        ftype = rng.choice(fault_types)
+                        dur = rng.uniform(0.12 * span_t, 0.30 * span_t)
+                        st = round(rng.uniform(min_t + 0.05 * span_t, max_t - dur - 0.05 * span_t), 4)
+                        en = round(min(max_t, st + dur), 4)
+                        expr = ""
+                        if ftype == "Bias":
+                            mag = round(rng.choice([-1.0, 1.0]) * rng.uniform(1.2, 2.5) * val_std, 4)
+                        elif ftype == "Gain":
+                            mag = round(rng.choice([rng.uniform(0.3, 0.6), rng.uniform(1.8, 2.8)]), 4)
+                        elif ftype == "Drift":
+                            mag = round(
+                                rng.choice([-1.0, 1.0]) * rng.uniform(0.8, 2.0) * val_std / max(dur, 1.0),
+                                4,
+                            )
+                        elif ftype == "Stuck":
+                            mag = round(val_med + rng.uniform(-0.3, 0.3) * val_std, 4)
+                        else:
+                            amp = round(rng.uniform(0.6, 1.5) * val_std, 4)
+                            expr = f"x + {amp} * sin(25 * t)"
+                            mag = amp
+                        specs.append(
+                            {
+                                "fault_id": f_idx,
+                                "type": ftype,
+                                "magnitude": mag,
+                                "custom_expression": expr,
+                                "start_time": st,
+                                "end_time": en,
+                                "active": True,
+                            }
+                        )
+
+                inj_df, act_faults, mask, _ = apply_fault_sequence(self.df, specs)
+                self.injected_df = inj_df
+                self.active_faults = act_faults
+                self.master_mask = mask
+
+                png_path = os.path.join(out_dir, f"{prefix}_blind.png")
+                csv_path = os.path.join(out_dir, f"{prefix}_signal.csv")
+                gt_path = os.path.join(out_dir, f"{prefix}_gt.json")
+
+                self.render_blind_waveform_png(png_path, width=1000)
+                inj_df.to_csv(csv_path, index=False)
+
+                meta = build_ground_truth_metadata(
+                    self.current_filename,
+                    inj_df["Timestamp"].to_numpy(dtype=float),
+                    inj_df["SensorValue"].to_numpy(dtype=float),
+                    specs,
+                )
+                with open(gt_path, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, indent=2)
+
+                if mask.any():
+                    faulty_count += 1
+                else:
+                    healthy_count += 1
+                manifest.append(
+                    {
+                        "sample": prefix,
+                        "is_faulty": bool(mask.any()),
+                        "num_faults": len(specs),
+                        "gt_path": gt_path,
+                    }
+                )
+        finally:
+            self.combo_math.blockSignals(True)
+            self.combo_math.setCurrentIndex(saved_math_idx)
+            self.combo_math.blockSignals(False)
+            self.injected_df = saved_injected
+            self.active_faults = saved_active_faults
+            self.master_mask = saved_mask
+            self.clear_all_fault_blocks(replot=False)
+            for s in saved_specs:
+                b = self.add_fault_block()
+                if b is not None:
+                    b.set_parameters(
+                        s["type"],
+                        s["magnitude"],
+                        s["start_time"],
+                        s["end_time"],
+                        custom_expr=s.get("custom_expression", ""),
+                        active=s.get("active", True),
+                        record_history=False,
+                    )
+            self.apply_faults()
+
+        return {
+            "output_dir": out_dir,
+            "num_samples": num_samples,
+            "healthy_count": healthy_count,
+            "faulty_count": faulty_count,
+            "manifest": manifest,
+        }
+
+    def evaluate_dataset_directory(self):
+        default_dir = self.current_file_dir or os.getcwd()
+        dataset_dir = QFileDialog.getExistingDirectory(
+            self, "Select Synthetic Dataset Folder (*_gt.json)", default_dir
+        )
+        if not dataset_dir:
+            return
+
+        sel = self.combo_eval_mode.currentText()
+        api_key = self.input_api_key.text().strip() or load_gemini_api_key()
+        model = self.combo_gemini_model.currentText().strip() or DEFAULT_GEMINI_MODELS[0]
+        thinking_level = self._get_thinking_level()
+
+        if sel == "Compare All 3 (Ablation)":
+            self._start_worker(
+                "ablate_dataset",
+                {
+                    "dataset_dir": dataset_dir,
+                    "api_key": api_key,
+                    "model": model,
+                    "thinking_level": thinking_level,
+                },
+            )
+            return
+
+        mode_map = {
+            "Hybrid (DSP + PNG)": "hybrid",
+            "DSP Only (Offline)": "dsp",
+            "Vision Only (PNG)": "vision",
+        }
+        mode = mode_map.get(sel, "dsp")
+        if mode in ("hybrid", "vision") and not api_key:
+            QMessageBox.information(
+                self,
+                "API Key Not Set",
+                "Vision / Hybrid evaluation requires a Gemini API key.\n"
+                "Falling back to Offline DSP mode (save a key in Setup to run Vision modes).",
+            )
+            mode = "dsp"
+
+        self._start_worker(
+            "evaluate_dataset",
+            {
+                "dataset_dir": dataset_dir,
+                "mode": mode,
+                "api_key": api_key,
+                "model": model,
+                "thinking_level": thinking_level,
+            },
+        )
+
+    def export_diagnosis_report(self):
+        if self.df is None:
+            return
+        out_dir = QFileDialog.getExistingDirectory(
+            self, "Select Output Folder for Diagnosis Report", self.current_file_dir
+        )
+        if not out_dir:
+            return
+        try:
+            paths = self.export_diagnosis_report_to_dir(out_dir)
+        except Exception as exc:
+            QMessageBox.critical(self, "Report Export Failed", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Report Exported",
+            f"Saved diagnosis report:\n• {paths['report_md']}\n• {paths['annotated_png']}",
+        )
+
+    def export_diagnosis_report_to_dir(self, out_dir: str) -> Dict[str, str]:
+        if self.df is None:
+            raise ValueError("No signal loaded.")
+        os.makedirs(out_dir, exist_ok=True)
+        stem = os.path.splitext(self.current_filename)[0] or "signal"
+        report_md = os.path.join(out_dir, f"{stem}_report.md")
+        annotated_png = os.path.join(out_dir, f"{stem}_annotated.png")
+
+        target_df = (
+            self.injected_df
+            if (self.master_mask is not None and self.master_mask.any())
+            else self.df
+        )
+        t_arr = target_df["Timestamp"].to_numpy(dtype=float)
+        y_arr = target_df["SensorValue"].to_numpy(dtype=float)
+        base_y = self.df["SensorValue"].to_numpy(dtype=float)
+
+        diag = self._last_diagnosis
+        if diag is None:
+            diag = offline_diagnosis(t_arr, y_arr, baseline_values=base_y)
+
+        exporter = pg.exporters.ImageExporter(self.graph_widget.getPlotItem())
+        exporter.parameters()["width"] = 1200
+        exporter.export(annotated_png)
+
+        active_specs = [b.to_spec() for b in self.fault_blocks if b.is_active]
+        hyps = diag.get("fault_hypotheses", [])
+        lines = [
+            f"# Signal Fault Diagnosis Report: {self.current_filename}",
+            "",
+            f"- **Generated (UTC):** {datetime.now(timezone.utc).isoformat()}",
+            f"- **Active Transform View:** {self.combo_math.currentText()}",
+            f"- **Samples:** {len(target_df)} (`{t_arr[0]:.3f}s` to `{t_arr[-1]:.3f}s`)",
+            "",
+            "## Diagnosis Summary",
+            f"- **Provider:** {diag.get('provider', 'Offline DSP')}",
+            f"- **Status:** {diag.get('status', 'Unknown')} (Confidence: {diag.get('confidence', '?')})",
+            f"- **Summary:** {diag.get('summary', '')}",
+            f"- **Recommended Transformation:** `{diag.get('recommended_transformation', 'Original Signal')}`",
+            f"- **Transform Reason:** {diag.get('transformation_reason', '')}",
+            "",
+            "## AI Fault Hypotheses",
+        ]
+        if hyps:
+            for h in hyps:
+                lines.append(
+                    f"- **{h.get('type', '?')}** `[{h.get('start_time', '?')}s - {h.get('end_time', '?')}s]`: {h.get('reason', '')}"
+                )
+        else:
+            lines.append("- None")
+
+        lines.extend(["", "## Injected Fault Recipe (Ground Truth)"])
+        if active_specs:
+            for s in active_specs:
+                detail = (
+                    f"expr=`{s['custom_expression']}`"
+                    if s["type"] == "Custom"
+                    else f"mag={s['magnitude']}"
+                )
+                lines.append(
+                    f"- **Fault {s['fault_id']} ({s['type']})** [{s['start_time']}s - {s['end_time']}s] ({detail})"
+                )
+        else:
+            lines.append("- No active injected faults.")
+
+        lines.extend(
+            [
+                "",
+                "## Annotated Plot",
+                f"![Annotated Plot]({os.path.basename(annotated_png)})",
+                "",
+            ]
+        )
+        with open(report_md, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+        return {"report_md": report_md, "annotated_png": annotated_png}
+
     def _start_worker(self, task_name: str, payload: Dict[str, Any]):
         if self._active_worker is not None and self._active_worker.isRunning():
             QMessageBox.information(self, "Gemini Busy", "Please wait or click Cancel Request first.")
@@ -1050,6 +1558,7 @@ class FaultInjectorGUI(QMainWindow):
             return
 
         if task_name == "diagnose":
+            self._last_diagnosis = result
             self._apply_triage_highlights(result.get("highlight_regions", []))
             rec_tx = result.get("recommended_transformation", "Original Signal")
             self._last_recommended_tx = rec_tx
@@ -1071,6 +1580,42 @@ class FaultInjectorGUI(QMainWindow):
                     lines.append(
                         f"  • {h.get('type', '?')} [{h.get('start_time', '?')}s–{h.get('end_time', '?')}s]: {h.get('reason', '')}"
                     )
+            self.txt_ai_console.setPlainText("\n".join(lines))
+            return
+
+        if task_name == "evaluate_dataset":
+            cm = result.get("confusion_matrix", {})
+            lines = [
+                f"Evaluation Mode: {result.get('mode', '?').upper()} ({result.get('model', '?')})",
+                f"Samples: {result.get('total_samples', 0)} | "
+                f"TP={cm.get('tp', 0)} FP={cm.get('fp', 0)} TN={cm.get('tn', 0)} FN={cm.get('fn', 0)}",
+                f"Accuracy:  {result.get('accuracy', 0.0):.3f} | Precision: {result.get('precision', 0.0):.3f}",
+                f"Recall:    {result.get('recall', 0.0):.3f} | F1 Score:  {result.get('f1_score', 0.0):.3f}",
+                f"Mean Temporal IoU: {result.get('mean_temporal_iou', 0.0):.3f}",
+                "Per-Type Detection Rate:",
+            ]
+            for ftype, stats in result.get("per_fault_type", {}).items():
+                lines.append(
+                    f"  - {ftype}: {stats.get('correct', 0)}/{stats.get('total', 0)} "
+                    f"({stats.get('detection_rate', 0.0):.1%})"
+                )
+            lines.append(f"Saved: {result.get('summary_path', '')}")
+            self.txt_ai_console.setPlainText("\n".join(lines))
+            return
+
+        if task_name == "ablate_dataset":
+            lines = ["3-Mode Ablation Comparison:"]
+            lines.append("Mode   | Acc   | Prec  | Rec   | F1    | IoU   | TP/FP/TN/FN")
+            lines.append("-------+-------+-------+-------+-------+-------+------------")
+            for row in result.get("comparison", []):
+                lines.append(
+                    f"{row['mode']:<6} | {row['accuracy']:.3f} | {row['precision']:.3f} | "
+                    f"{row['recall']:.3f} | {row['f1_score']:.3f} | {row['mean_temporal_iou']:.3f} | "
+                    f"{row['tp']}/{row['fp']}/{row['tn']}/{row['fn']}"
+                )
+            if result.get("note"):
+                lines.append(f"Note: {result['note']}")
+            lines.append(f"Saved: {result.get('ablation_csv', '')}")
             self.txt_ai_console.setPlainText("\n".join(lines))
 
     def _on_ai_failed(
@@ -1107,18 +1652,25 @@ class FaultInjectorGUI(QMainWindow):
     def update_telemetry_ui(self, status, x_val, y_val):
         math_op = self.combo_math.currentText()
         math_str = f" | Transformed: {math_op}" if math_op != "Original Signal" else ""
+        x_lbl = "Freq:" if math_op == "FFT Spectrum (Hz)" else "Time:"
+        x_suffix = " Hz" if (math_op == "FFT Spectrum (Hz)" and x_val != "--") else ""
+        y_lbl = "Mag: " if math_op == "FFT Spectrum (Hz)" else "Value:"
 
         self.lbl_telemetry.setText(
             f"Source: {self.current_filename}\n"
             f"Status: {status}{math_str}\n"
             f"------------------\n"
-            f"Time:  {x_val}\n"
-            f"Value: {y_val}"
+            f"{x_lbl}  {x_val}{x_suffix}\n"
+            f"{y_lbl} {y_val}"
         )
 
     def mouse_moved(self, evt):
         pos = evt[0]
-        if self.graph_widget.sceneBoundingRect().contains(pos) and self.plot_x is not None:
+        if (
+            self.graph_widget.sceneBoundingRect().contains(pos)
+            and self.plot_x is not None
+            and len(self.plot_x) > 0
+        ):
             mousePoint = self.graph_widget.plotItem.vb.mapSceneToView(pos)
             mouse_x = mousePoint.x()
 
@@ -1127,16 +1679,28 @@ class FaultInjectorGUI(QMainWindow):
             closest_x = self.plot_x[idx]
             closest_y = self.plot_y[idx]
             status_str = "Original Signal"
+            math_op = self.combo_math.currentText()
 
-            if (
+            if math_op == "FFT Spectrum (Hz)":
+                if self.plot_inj_y is not None and idx < len(self.plot_inj_y):
+                    closest_y = self.plot_inj_y[idx]
+                    status_str = "Injected Spectrum"
+                else:
+                    status_str = "Base Spectrum"
+            elif (
                 self.master_mask is not None
                 and self.expanded_mask is not None
                 and self.plot_inj_y is not None
+                and len(self.expanded_mask) == len(self.plot_x)
                 and self.expanded_mask[idx]
             ):
                 closest_y = self.plot_inj_y[idx]
 
-                if self.master_mask[idx] and self.active_faults is not None:
+                if (
+                    idx < len(self.master_mask)
+                    and self.master_mask[idx]
+                    and self.active_faults is not None
+                ):
                     active_indices = np.where(self.active_faults[:, idx])[0]
                     status_parts = [f"Fault {self.fault_blocks[i].id}" for i in active_indices]
                     status_str = " + ".join(status_parts)

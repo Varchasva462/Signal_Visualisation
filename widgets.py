@@ -1,16 +1,19 @@
 from typing import Any, Dict
 
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -298,3 +301,88 @@ class CSVColumnMapperDialog(QDialog):
 
     def get_mapping(self):
         return self.combo_time.currentText(), self.combo_value.currentText()
+
+
+class BatchDatasetDialog(QDialog):
+    """Configuration dialog for Batch Synthetic Dataset Generator."""
+
+    def __init__(self, default_dir: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Batch Synthetic Dataset Generator")
+        self.resize(460, 340)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        layout.addWidget(QLabel("Output Folder:"))
+        dir_row = QHBoxLayout()
+        self.input_dir = QLineEdit(default_dir)
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self.input_dir, stretch=1)
+        dir_row.addWidget(btn_browse)
+        layout.addLayout(dir_row)
+
+        counts_row = QHBoxLayout()
+        c1 = QVBoxLayout()
+        c1.addWidget(QLabel("Total Samples:"))
+        self.spin_count = QSpinBox()
+        self.spin_count.setRange(1, 500)
+        self.spin_count.setValue(12)
+        c1.addWidget(self.spin_count)
+
+        c2 = QVBoxLayout()
+        c2.addWidget(QLabel("Healthy Fraction:"))
+        self.spin_healthy = NoScrollSpinBox()
+        self.spin_healthy.setRange(0.0, 0.8)
+        self.spin_healthy.setSingleStep(0.05)
+        self.spin_healthy.setValue(0.25)
+        c2.addWidget(self.spin_healthy)
+
+        c3 = QVBoxLayout()
+        c3.addWidget(QLabel("Max Faults / Sample:"))
+        self.spin_max_faults = QSpinBox()
+        self.spin_max_faults.setRange(1, 4)
+        self.spin_max_faults.setValue(2)
+        c3.addWidget(self.spin_max_faults)
+
+        counts_row.addLayout(c1)
+        counts_row.addLayout(c2)
+        counts_row.addLayout(c3)
+        layout.addLayout(counts_row)
+
+        layout.addWidget(QLabel("Fault Types to Synthesize:"))
+        types_row = QHBoxLayout()
+        self.type_checks: Dict[str, QCheckBox] = {}
+        for ftype in ("Bias", "Gain", "Drift", "Stuck", "Custom"):
+            chk = QCheckBox(ftype)
+            chk.setChecked(True)
+            self.type_checks[ftype] = chk
+            types_row.addWidget(chk)
+        layout.addLayout(types_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_dir(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select Output Directory", self.input_dir.text()
+        )
+        if chosen:
+            self.input_dir.setText(chosen)
+
+    def get_config(self) -> Dict[str, Any]:
+        selected_types = [t for t, chk in self.type_checks.items() if chk.isChecked()]
+        if not selected_types:
+            selected_types = ["Bias"]
+        return {
+            "output_dir": self.input_dir.text().strip(),
+            "num_samples": self.spin_count.value(),
+            "healthy_fraction": self.spin_healthy.value(),
+            "max_faults": self.spin_max_faults.value(),
+            "fault_types": selected_types,
+        }

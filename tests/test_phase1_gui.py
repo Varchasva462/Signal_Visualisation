@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import QApplication
 
+from evaluate_dataset import evaluate_dataset_folder
 from main_window import FaultInjectorGUI
 
 
@@ -160,6 +161,97 @@ class TestPhase1GUI(unittest.TestCase):
             ).to_csv(path, index=False)
             self.assertTrue(self.win.load_csv_from_path(path, auto_accept_mapping=True))
             self.assertEqual(len(self.win.df), 3)
+
+    def test_fft_and_residual_transforms_and_mouse_hover(self):
+        b1 = self.win.fault_blocks[0]
+        b1.set_parameters("Bias", 3.0, 2.0, 4.0, active=True, record_history=True)
+        self.win.apply_faults()
+
+        # Residual transform
+        idx_res = self.win.combo_math.findText("Residual (Injected - Base)")
+        self.assertGreaterEqual(idx_res, 0)
+        self.win.combo_math.setCurrentIndex(idx_res)
+        np.testing.assert_allclose(self.win.plot_y, np.zeros(len(self.win.df)))
+        t = self.win.df["Timestamp"].to_numpy()
+        mid_idx = int(np.abs(t - 3.0).argmin())
+        self.assertAlmostEqual(self.win.plot_inj_y[mid_idx], 3.0, places=5)
+
+        # FFT transform + safe mouse hover (frequency length != sample length)
+        idx_fft = self.win.combo_math.findText("FFT Spectrum (Hz)")
+        self.assertGreaterEqual(idx_fft, 0)
+        self.win.combo_math.setCurrentIndex(idx_fft)
+        self.assertLess(len(self.win.plot_x), len(self.win.df))
+        self.assertIsNotNone(self.win.plot_inj_y)
+
+        self.win.resize(1200, 700)
+        self.win.show()
+        QApplication.processEvents()
+        center_pos = self.win.graph_widget.sceneBoundingRect().center()
+        self.win.mouse_moved((center_pos,))
+        self.assertIn("Freq:", self.win.lbl_telemetry.text())
+
+    def test_fault_recipe_save_and_load(self):
+        b1 = self.win.fault_blocks[0]
+        b1.set_parameters("Bias", 2.5, 1.0, 3.0, active=True, record_history=True)
+        b2 = self.win.add_fault_block()
+        b2.set_parameters("Custom", 1.0, 4.0, 6.0, custom_expr="x + 0.5*sin(t)", active=True, record_history=True)
+        self.win.apply_faults()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe_path = os.path.join(tmp, "test.faults.json")
+            self.win.save_fault_recipe_to_path(recipe_path)
+            self.assertTrue(os.path.exists(recipe_path))
+
+            self.win.clear_all_fault_blocks(replot=True)
+            self.assertEqual(len(self.win.fault_blocks), 0)
+
+            loaded_count = self.win.load_fault_recipe_from_path(recipe_path)
+            self.assertEqual(loaded_count, 2)
+            self.assertEqual(len(self.win.fault_blocks), 2)
+            self.assertEqual(self.win.fault_blocks[0].to_spec()["type"], "Bias")
+            self.assertEqual(self.win.fault_blocks[1].to_spec()["type"], "Custom")
+            self.assertEqual(self.win.fault_blocks[1].to_spec()["custom_expression"], "x + 0.5*sin(t)")
+
+    def test_batch_dataset_export_and_evaluate(self):
+        b1 = self.win.fault_blocks[0]
+        b1.set_parameters("Bias", 1.5, 1.0, 2.0, active=True, record_history=True)
+        self.win.apply_faults()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = self.win.run_batch_dataset_export(
+                {
+                    "output_dir": tmp,
+                    "num_samples": 4,
+                    "healthy_fraction": 0.25,
+                    "max_faults": 2,
+                    "fault_types": ["Bias", "Stuck"],
+                },
+                seed=7,
+            )
+            self.assertEqual(summary["num_samples"], 4)
+            self.assertEqual(summary["healthy_count"], 1)
+            self.assertEqual(summary["faulty_count"], 3)
+            # Live UI block preserved
+            self.assertEqual(len(self.win.fault_blocks), 1)
+            self.assertAlmostEqual(self.win.fault_blocks[0].to_spec()["magnitude"], 1.5, places=4)
+
+            eval_out = evaluate_dataset_folder(tmp, mode="dsp")
+            self.assertEqual(eval_out["total_samples"], 4)
+            self.assertTrue(os.path.exists(eval_out["summary_path"]))
+
+    def test_export_diagnosis_report(self):
+        b1 = self.win.fault_blocks[0]
+        b1.set_parameters("Drift", 0.8, 2.0, 5.0, active=True, record_history=True)
+        self.win.apply_faults()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self.win.export_diagnosis_report_to_dir(tmp)
+            self.assertTrue(os.path.exists(paths["report_md"]))
+            self.assertTrue(os.path.exists(paths["annotated_png"]))
+            self.assertGreater(os.path.getsize(paths["annotated_png"]), 1000)
+            with open(paths["report_md"], "r", encoding="utf-8") as f:
+                md_text = f.read()
+            self.assertIn("Signal Fault Diagnosis Report", md_text)
+            self.assertIn("Drift", md_text)
 
 
 if __name__ == "__main__":

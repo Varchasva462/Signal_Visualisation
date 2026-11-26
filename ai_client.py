@@ -754,6 +754,72 @@ def diagnose_signal(
     return out
 
 
+def diagnose_vision_only(
+    api_key: str,
+    model: str,
+    image_path: str,
+    thinking_level: str = "low",
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """Evaluate strictly from the blind waveform PNG without DSP numerical metrics (for ablation)."""
+    key = load_gemini_api_key(api_key)
+    if not key:
+        raise ValueError("Gemini API key is required for Vision-Only evaluation.")
+    if not image_path or not os.path.exists(image_path):
+        raise ValueError(f"Blind PNG image is required for Vision-Only mode: {image_path}")
+
+    system_prompt = (
+        "You are a visual sensor waveform fault analyst. Inspect ONLY the attached waveform plot image.\n"
+        "Determine whether the waveform looks Normal or Faulty, estimate approximate anomalous time intervals "
+        "from the x-axis ticks if visible, and return strict JSON with keys:\n"
+        '  "status": "Normal" | "Faulty" | "Uncertain",\n'
+        '  "confidence": "High" | "Medium" | "Low",\n'
+        '  "summary": concise visual observation,\n'
+        '  "fault_hypotheses": [{"type": "...", "start_time": 0.0, "end_time": 1.0, "reason": "..."}],\n'
+        '  "highlight_regions": [{"start_time": 0.0, "end_time": 1.0, "label": "..."}],\n'
+        '  "recommended_transformation": one of ("Original Signal", "Log(|Y|)", "Log(|X|)", "Derivative (dy/dx)"),\n'
+        '  "transformation_reason": concise string.'
+    )
+    raw, vision_note, used_model = call_gemini(
+        key,
+        model,
+        system_prompt,
+        "Classify this blind sensor waveform plot visually.",
+        image_path=image_path,
+        expect_json=True,
+        thinking_level=thinking_level,
+        cancel_event=cancel_event,
+    )
+    parsed = extract_json_payload(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("Vision-Only diagnostic response must be a JSON object.")
+
+    status = str(parsed.get("status", "Uncertain"))
+    hyps = parsed.get("fault_hypotheses") or []
+    regions = parsed.get("highlight_regions") or []
+    if status.lower() == "normal":
+        hyps, regions = [], []
+
+    rec_tx = parsed.get("recommended_transformation", "Original Signal")
+    if rec_tx not in VALID_TRANSFORMATIONS:
+        rec_tx = "Original Signal"
+
+    out = {
+        "status": status,
+        "confidence": str(parsed.get("confidence", "Medium")),
+        "summary": str(parsed.get("summary", "")),
+        "fault_hypotheses": hyps,
+        "highlight_regions": regions,
+        "recommended_transformation": rec_tx,
+        "transformation_reason": str(parsed.get("transformation_reason", "")),
+        "model_used": used_model,
+        "provider": f"Gemini Vision-Only ({used_model})",
+    }
+    if vision_note:
+        out["vision_note"] = vision_note
+    return out
+
+
 class GeminiWorker(QThread):
     """Background worker running Gemini API & DSP tasks off the GUI thread."""
 
@@ -800,8 +866,29 @@ class GeminiWorker(QThread):
                     thinking_level=thinking_level,
                     cancel_event=self.cancel_event,
                 )
+            elif self.task_name == "evaluate_dataset":
+                from evaluate_dataset import evaluate_dataset_folder
+
+                res = evaluate_dataset_folder(
+                    self.payload["dataset_dir"],
+                    mode=self.payload.get("mode", "hybrid"),
+                    api_key=api_key,
+                    model=model,
+                    thinking_level=thinking_level,
+                    cancel_event=self.cancel_event,
+                )
+            elif self.task_name == "ablate_dataset":
+                from evaluate_dataset import compare_modes_on_dataset
+
+                res = compare_modes_on_dataset(
+                    self.payload["dataset_dir"],
+                    api_key=api_key,
+                    model=model,
+                    thinking_level=thinking_level,
+                    cancel_event=self.cancel_event,
+                )
             else:
-                raise ValueError(f"Unknown GeminiWorker task: {self.task_name}")
+                raise ValueError(f"Unknown AIWorker task: {self.task_name}")
             if self.cancel_event.is_set():
                 self.task_cancelled.emit(self.task_name)
                 return

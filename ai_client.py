@@ -18,10 +18,30 @@ ENV_VAR_NAME = "GEMINI_API_KEY"
 _PLACEHOLDER_KEY = "your_gemini_api_key_here"
 DEFAULT_GEMINI_MODELS = [
     "gemini-3.0-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
+    "gemini-2.5-pro",
 ]
+_UNAVAILABLE_MODELS = set()
+_EXCLUDED_MODEL_TOKENS = (
+    "tts",
+    "image",
+    "audio",
+    "live",
+    "robotics",
+    "computer-use",
+    "customtools",
+    "deep-research",
+    "embedding",
+    "aqa",
+    "learnlm",
+    "veo",
+    "imagen",
+    "gemma",
+    "gemini-1.",
+    "-exp",
+    "preview",
+)
 VALID_FAULT_TYPES = ("Bias", "Gain", "Drift", "Stuck", "Custom")
 VALID_TRANSFORMATIONS = (
     "Original Signal",
@@ -220,32 +240,62 @@ def extract_json_payload(raw_text: str) -> Any:
 
 
 def list_available_gemini_models(api_key: str) -> List[str]:
-    """Fetch live generateContent-capable Gemini models sorted with best Flash models first."""
+    """Fetch and curate only relevant, working Gemini Flash/Pro models (max 5)."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-    resp = _http_json(url, timeout=15)
+    resp = _http_json(url, timeout=12)
     raw_models = [
         m["name"].replace("models/", "")
         for m in resp.get("models", [])
         if "generateContent" in m.get("supportedGenerationMethods", [])
     ]
-    # Keep standard gemini text/multimodal models prioritized over specialized tts/image/lite variants
+
+    def _is_relevant(name: str, allow_preview: bool = False) -> bool:
+        low = name.lower()
+        if not low.startswith("gemini-"):
+            return False
+        if name in _UNAVAILABLE_MODELS:
+            return False
+        # Exclude dated snapshots (-001, -002, -latest, -09-2025, etc.) to keep list clean
+        if re.search(r"-(?:\d{3}|latest|\d{2}-\d{4})$", low):
+            return False
+        for tok in _EXCLUDED_MODEL_TOKENS:
+            if allow_preview and tok in ("preview", "-exp"):
+                continue
+            if tok in low:
+                return False
+        return ("flash" in low or "pro" in low)
+
+    filtered = [m for m in raw_models if _is_relevant(m, allow_preview=False)]
+    if not filtered:
+        filtered = [m for m in raw_models if _is_relevant(m, allow_preview=True)]
+
     def _rank(name: str) -> Tuple[int, int, str]:
         low = name.lower()
-        if not low.startswith("gemini"):
-            return (9, 0, low)
-        if any(bad in low for bad in ("tts", "image", "audio", "robotics", "computer-use", "customtools")):
-            return (5, 0, low)
         ver_match = re.search(r"gemini-(\d+)\.(\d+)", low)
         ver_score = -(int(ver_match.group(1)) * 100 + int(ver_match.group(2))) if ver_match else 0
-        is_flash = 0 if "flash" in low and "lite" not in low else (1 if "pro" in low else 2)
-        is_preview = 1 if ("preview" in low or "exp" in low) else 0
-        return (is_flash, is_preview * 1000 + ver_score, low)
+        # Prefer fast Flash / Flash-Lite models over slower Pro models
+        tier = 0 if "flash" in low else 1
+        lite_penalty = 1 if "lite" in low else 0
+        return (tier, ver_score * 10 + lite_penalty, low)
 
-    return sorted(raw_models, key=_rank)
+    deduped = list(dict.fromkeys(sorted(filtered, key=_rank)))
+    return deduped[:5]
+
+
+def _thinking_config_for_model(model_name: str) -> Optional[Dict[str, Any]]:
+    """Minimize hidden thinking tokens so Gemini responds quickly for JSON tasks."""
+    low = model_name.lower()
+    if "gemini-3" in low:
+        return {"thinkingLevel": "LOW"}
+    if "gemini-2.5" in low:
+        if "pro" in low:
+            return {"thinkingBudget": 128}
+        return {"thinkingBudget": 0}
+    return None
 
 
 def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Dict[str, Any]:
-    """Verify Gemini API key and list available generateContent models."""
+    """Verify Gemini API key and return curated relevant generateContent models."""
     key = load_gemini_api_key(api_key)
     if not key:
         return {
@@ -262,15 +312,15 @@ def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Di
             "available_models": models,
             "recommended_model": recommended,
             "message": (
-                f"API Key verified! Switched from '{chosen}' (unavailable) to '{recommended}'.\n"
-                f"Available models: {', '.join(models[:6])}"
+                f"API Key verified! Switched from '{chosen}' to '{recommended}'.\n"
+                f"Relevant models: {', '.join(models)}"
             ),
         }
     return {
         "ok": True,
         "available_models": models,
         "recommended_model": chosen,
-        "message": f"Connected to Google Gemini API! Model '{chosen}' is ready ({len(models)} models available).",
+        "message": f"Connected to Google Gemini API! Active model: '{chosen}'.\nAvailable: {', '.join(models)}",
     }
 
 
@@ -282,7 +332,7 @@ def call_gemini(
     image_path: Optional[str] = None,
     expect_json: bool = True,
 ) -> Tuple[str, Optional[str], str]:
-    """Call Gemini generateContent REST API with optional PNG and automatic 404/503/timeout failover.
+    """Call Gemini generateContent REST API with low-latency config and automatic failover.
 
     Returns (response_text, optional_note, model_actually_used).
     """
@@ -292,7 +342,12 @@ def call_gemini(
 
     gem_model = (model or "gemini-3.0-flash").strip()
 
-    def _send(target_model: str, use_image: bool, use_json_mime: bool) -> str:
+    def _send(
+        target_model: str,
+        use_image: bool,
+        use_json_mime: bool,
+        use_thinking_cfg: bool,
+    ) -> str:
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{target_model}:generateContent?key={key}"
@@ -303,29 +358,75 @@ def call_gemini(
                 img_b64 = base64.b64encode(f.read()).decode("ascii")
             parts.append({"inlineData": {"mimeType": "image/png", "data": img_b64}})
 
-        gen_cfg: Dict[str, Any] = {"temperature": 0.1}
+        gen_cfg: Dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": 500}
         if use_json_mime:
             gen_cfg["responseMimeType"] = "application/json"
+        if use_thinking_cfg:
+            t_cfg = _thinking_config_for_model(target_model)
+            if t_cfg:
+                gen_cfg["thinkingConfig"] = t_cfg
 
         payload = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
-        resp = _http_json(endpoint, payload=payload, timeout=25)
+        resp = _http_json(endpoint, payload=payload, timeout=18)
         cands = resp.get("candidates", [])
         if not cands:
             raise RuntimeError("Gemini API returned no candidates.")
         return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
 
     def _call_for_model(target_model: str) -> Tuple[str, Optional[str]]:
+        has_thinking = _thinking_config_for_model(target_model) is not None
         try:
-            return _send(target_model, use_image=bool(image_path), use_json_mime=expect_json), None
+            return (
+                _send(
+                    target_model,
+                    use_image=bool(image_path),
+                    use_json_mime=expect_json,
+                    use_thinking_cfg=has_thinking,
+                ),
+                None,
+            )
         except urllib.error.HTTPError as exc:
-            if exc.code == 400 and image_path:
-                text = _send(target_model, use_image=False, use_json_mime=expect_json)
-                return text, f"Model '{target_model}' rejected image attachment; used DSP metrics + text."
-            if exc.code == 400 and expect_json:
-                text = _send(target_model, use_image=False, use_json_mime=False)
+            if exc.code != 400:
+                raise
+            if has_thinking:
+                try:
+                    return (
+                        _send(
+                            target_model,
+                            use_image=bool(image_path),
+                            use_json_mime=expect_json,
+                            use_thinking_cfg=False,
+                        ),
+                        None,
+                    )
+                except urllib.error.HTTPError as exc2:
+                    if exc2.code != 400:
+                        raise
+            if image_path:
+                try:
+                    text = _send(
+                        target_model,
+                        use_image=False,
+                        use_json_mime=expect_json,
+                        use_thinking_cfg=False,
+                    )
+                    return (
+                        text,
+                        f"Model '{target_model}' rejected image attachment; used DSP metrics + text.",
+                    )
+                except urllib.error.HTTPError as exc3:
+                    if exc3.code != 400:
+                        raise
+            if expect_json:
+                text = _send(
+                    target_model,
+                    use_image=False,
+                    use_json_mime=False,
+                    use_thinking_cfg=False,
+                )
                 return text, None
             raise
 
@@ -343,9 +444,11 @@ def call_gemini(
         reason = _is_retryable_exc(exc)
         if not reason:
             raise
+        if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+            _UNAVAILABLE_MODELS.add(gem_model)
 
         if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
-            time.sleep(0.8)
+            time.sleep(0.5)
             try:
                 text, note = _call_for_model(gem_model)
                 return text, note, gem_model
@@ -364,6 +467,8 @@ def call_gemini(
                 full_note = f"{switch_note} {note}".strip() if note else switch_note
                 return text, full_note, candidate
             except Exception as inner_exc:
+                if isinstance(inner_exc, urllib.error.HTTPError) and inner_exc.code == 404:
+                    _UNAVAILABLE_MODELS.add(candidate)
                 if _is_retryable_exc(inner_exc):
                     continue
                 raise
@@ -511,8 +616,13 @@ def diagnose_signal(
         '  "recommended_transformation": one of ("Original Signal", "Log(|Y|)", "Log(|X|)", "Derivative (dy/dx)"),\n'
         '  "transformation_reason": concise string.'
     )
+    compact_report = {
+        k: v
+        for k, v in dsp_diag["signal_report"].items()
+        if v not in ([], {}, None)
+    }
     user_prompt = (
-        f"DSP Analysis Report:\n{json.dumps(dsp_diag['signal_report'], indent=2)}\n\n"
+        f"DSP Report:\n{json.dumps(compact_report, separators=(',', ':'))}\n\n"
         f"Question: {user_question.strip() or 'Diagnose any faults, intervals, and best transformation.'}"
     )
 

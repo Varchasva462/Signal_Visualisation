@@ -872,7 +872,8 @@ class FaultInjectorGUI(QMainWindow):
             fd, tmp_png = tempfile.mkstemp(suffix="_blind.png")
             os.close(fd)
             self._temp_blind_png = tmp_png
-            self.render_blind_waveform_png(tmp_png, width=1000)
+            # Use compact 640px PNG for fast multimodal API upload & tokenization
+            self.render_blind_waveform_png(tmp_png, width=640)
             img_path = tmp_png
 
         self._start_worker(

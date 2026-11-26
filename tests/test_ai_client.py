@@ -10,12 +10,14 @@ import numpy as np
 import pandas as pd
 
 from ai_client import (
+    _UNAVAILABLE_MODELS,
     build_faults_from_prompt,
     check_gemini_connection,
     clear_gemini_api_key_from_env,
     diagnose_signal,
     extract_json_payload,
     get_gemini_key_status,
+    list_available_gemini_models,
     load_gemini_api_key,
     mask_api_key,
     save_gemini_api_key_to_env,
@@ -40,6 +42,7 @@ class _FakeHTTPResponse:
 
 class TestPhase2AI(unittest.TestCase):
     def setUp(self):
+        _UNAVAILABLE_MODELS.clear()
         self.t = np.linspace(0.0, 10.0, 1000)
         self.y = np.sin(2.0 * np.pi * self.t)
         self.df = pd.DataFrame({"Timestamp": self.t, "SensorValue": self.y})
@@ -194,9 +197,9 @@ class TestPhase2AI(unittest.TestCase):
     def test_diagnose_vision_fallback_on_http_400(self, mock_urlopen):
         calls = {"n": 0}
 
-        def _side_effect(req, timeout=90):
+        def _side_effect(req, timeout=18):
             calls["n"] += 1
-            if calls["n"] == 1:
+            if req.data and b"inlineData" in req.data:
                 raise urllib.error.HTTPError(
                     req.full_url, 400, "Bad Request", {}, io.BytesIO(b"image not supported")
                 )
@@ -247,7 +250,7 @@ class TestPhase2AI(unittest.TestCase):
                 self.y,
                 image_path=png_path,
             )
-            self.assertEqual(calls["n"], 2)
+            self.assertGreaterEqual(calls["n"], 2)
             self.assertEqual(res["status"], "Faulty")
             self.assertIn("vision_note", res)
         finally:
@@ -475,6 +478,27 @@ class TestPhase2AI(unittest.TestCase):
                 os.environ["GEMINI_API_KEY"] = orig
             else:
                 os.environ.pop("GEMINI_API_KEY", None)
+
+    @patch("ai_client.urllib.request.urlopen")
+    def test_model_curation_filters_irrelevant_and_deprecated(self, mock_urlopen):
+        _UNAVAILABLE_MODELS.clear()
+        mock_urlopen.return_value = _FakeHTTPResponse(
+            {
+                "models": [
+                    {"name": "models/gemini-3.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.0-flash-001", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemma-3-27b-it", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-1.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-robotics-er-1.5", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            }
+        )
+        models = list_available_gemini_models("AIzaFakeKey123")
+        self.assertEqual(models, ["gemini-3.0-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"])
 
 
 if __name__ == "__main__":

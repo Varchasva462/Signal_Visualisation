@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -31,6 +32,7 @@ from PyQt6.QtWidgets import (
 
 from ai_client import (
     DEFAULT_GEMINI_MODELS,
+    THINKING_LEVELS,
     GeminiWorker,
     clear_gemini_api_key_from_env,
     get_gemini_key_status,
@@ -158,6 +160,7 @@ class FaultInjectorGUI(QMainWindow):
         self.triage_regions: List[pg.LinearRegionItem] = []
 
         self._active_worker: Optional[GeminiWorker] = None
+        self._retired_workers: List[GeminiWorker] = []
         self._temp_blind_png: Optional[str] = None
         self._last_recommended_tx: Optional[str] = None
 
@@ -380,6 +383,25 @@ class FaultInjectorGUI(QMainWindow):
         self.chk_attach_png = QCheckBox("Attach Blind PNG (Multimodal Vision + DSP)")
         self.chk_attach_png.setChecked(True)
         api_lyt.addWidget(self.chk_attach_png)
+
+        think_row = QHBoxLayout()
+        think_row.setSpacing(8)
+        self.lbl_thinking = QLabel("Thinking: Low (Fast)")
+        self.lbl_thinking.setStyleSheet(
+            "text-transform: none; font-size: 11px; font-weight: 700; color: #334155; margin-top: 0px;"
+        )
+        self.slider_thinking = QSlider(Qt.Orientation.Horizontal)
+        self.slider_thinking.setRange(0, 2)
+        self.slider_thinking.setValue(0)
+        self.slider_thinking.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider_thinking.setTickInterval(1)
+        self.slider_thinking.setToolTip(
+            "Low (Fast) for simple faults; Medium/High for multi-fault or complex math."
+        )
+        self.slider_thinking.valueChanged.connect(self._on_thinking_changed)
+        think_row.addWidget(self.lbl_thinking)
+        think_row.addWidget(self.slider_thinking, stretch=1)
+        api_lyt.addLayout(think_row)
         lyt.addWidget(c_api)
 
         # Card 2: Plain-English Fault Builder
@@ -426,12 +448,23 @@ class FaultInjectorGUI(QMainWindow):
         d_row.addWidget(self.btn_clear_highlights, stretch=1)
         diag_lyt.addLayout(d_row)
 
+        tx_cancel_row = QHBoxLayout()
+        tx_cancel_row.setSpacing(6)
         self.btn_apply_suggested_tx = QPushButton("Apply Suggested Transformation")
         self.btn_apply_suggested_tx.setMinimumWidth(0)
         self.btn_apply_suggested_tx.setStyleSheet("background-color: #2563eb;")
         self.btn_apply_suggested_tx.setEnabled(False)
         self.btn_apply_suggested_tx.clicked.connect(self.apply_suggested_transformation)
-        diag_lyt.addWidget(self.btn_apply_suggested_tx)
+
+        self.btn_cancel_ai = QPushButton("Cancel Request")
+        self.btn_cancel_ai.setMinimumWidth(0)
+        self.btn_cancel_ai.setStyleSheet("background-color: #dc2626;")
+        self.btn_cancel_ai.setEnabled(False)
+        self.btn_cancel_ai.clicked.connect(self.cancel_ai_request)
+
+        tx_cancel_row.addWidget(self.btn_apply_suggested_tx, stretch=2)
+        tx_cancel_row.addWidget(self.btn_cancel_ai, stretch=1)
+        diag_lyt.addLayout(tx_cancel_row)
 
         self.txt_ai_console = SmartConsoleTextEdit()
         self.txt_ai_console.setObjectName("aiConsole")
@@ -520,11 +553,21 @@ class FaultInjectorGUI(QMainWindow):
         ):
             btn.setEnabled(state)
 
+    def _on_thinking_changed(self, value: int):
+        labels = ("Low (Fast)", "Medium (Balanced)", "High (Complex)")
+        idx = max(0, min(2, int(value)))
+        self.lbl_thinking.setText(f"Thinking: {labels[idx]}")
+
+    def _get_thinking_level(self) -> str:
+        idx = max(0, min(len(THINKING_LEVELS) - 1, int(self.slider_thinking.value())))
+        return THINKING_LEVELS[idx]
+
     def _set_ai_busy(self, busy: bool):
         has_data = self.df is not None
         self.btn_test_gemini.setEnabled(not busy)
         self.btn_build_faults.setEnabled(has_data and not busy)
         self.btn_diagnose.setEnabled(has_data and not busy)
+        self.btn_cancel_ai.setEnabled(busy)
 
     def handle_plot_options(self, index):
         if index == 0:
@@ -812,12 +855,44 @@ class FaultInjectorGUI(QMainWindow):
             QMessageBox.information(self, "Gemini Busy", "Please wait for the current AI call to finish.")
             return
         self._set_ai_busy(True)
-        self.txt_ai_console.setPlainText(f"Running '{task_name}'...")
+    def _start_worker(self, task_name: str, payload: Dict[str, Any]):
+        if self._active_worker is not None and self._active_worker.isRunning():
+            QMessageBox.information(self, "Gemini Busy", "Please wait or click Cancel Request first.")
+            return
+        self._set_ai_busy(True)
+        level = payload.get("thinking_level", self._get_thinking_level())
+        self.txt_ai_console.setPlainText(
+            f"Running '{task_name}' (thinking: {level})...\nClick 'Cancel Request' anytime to abort."
+        )
         worker = GeminiWorker(task_name, payload, parent=self)
-        worker.task_finished.connect(self._on_ai_finished)
-        worker.task_failed.connect(self._on_ai_failed)
+        worker.task_finished.connect(
+            lambda t, res, w=worker: self._on_ai_finished(t, res, w)
+        )
+        worker.task_failed.connect(
+            lambda t, err, w=worker: self._on_ai_failed(t, err, w)
+        )
+        worker.task_cancelled.connect(
+            lambda t, w=worker: self._on_ai_cancelled(t, w)
+        )
         self._active_worker = worker
         worker.start()
+
+    def cancel_ai_request(self):
+        worker = self._active_worker
+        if worker is None:
+            return
+        worker.cancel()
+        self._active_worker = None
+        if worker.isRunning():
+            self._retired_workers.append(worker)
+            worker.finished.connect(
+                lambda w=worker: self._retired_workers.remove(w)
+                if w in self._retired_workers
+                else None
+            )
+        self._set_ai_busy(False)
+        self._cleanup_temp_blind_png()
+        self.txt_ai_console.setPlainText("Request cancelled by user.")
 
     def _cleanup_temp_blind_png(self):
         if self._temp_blind_png and os.path.exists(self._temp_blind_png):
@@ -854,6 +929,7 @@ class FaultInjectorGUI(QMainWindow):
                 "time_min": float(t.min()),
                 "time_max": float(t.max()),
                 "amp_scale": max(float(np.std(y)), 0.5),
+                "thinking_level": self._get_thinking_level(),
             },
         )
 
@@ -886,6 +962,7 @@ class FaultInjectorGUI(QMainWindow):
                 "baseline_values": self.df["SensorValue"].to_numpy(dtype=float),
                 "image_path": img_path,
                 "user_question": self.input_diag_question.text().strip(),
+                "thinking_level": self._get_thinking_level(),
             },
         )
 
@@ -923,7 +1000,12 @@ class FaultInjectorGUI(QMainWindow):
             if idx >= 0:
                 self.combo_math.setCurrentIndex(idx)
 
-    def _on_ai_finished(self, task_name: str, result: Dict[str, Any]):
+    def _on_ai_finished(
+        self, task_name: str, result: Dict[str, Any], worker: Optional[GeminiWorker] = None
+    ):
+        if worker is not None and worker is not self._active_worker:
+            return
+        self._active_worker = None
         self._set_ai_busy(False)
         self._cleanup_temp_blind_png()
 
@@ -991,11 +1073,36 @@ class FaultInjectorGUI(QMainWindow):
                     )
             self.txt_ai_console.setPlainText("\n".join(lines))
 
-    def _on_ai_failed(self, task_name: str, error_msg: str):
+    def _on_ai_failed(
+        self, task_name: str, error_msg: str, worker: Optional[GeminiWorker] = None
+    ):
+        if worker is not None and worker is not self._active_worker:
+            return
+        self._active_worker = None
         self._set_ai_busy(False)
         self._cleanup_temp_blind_png()
         self.txt_ai_console.setPlainText(f"[{task_name} failed]\n{error_msg}")
         QMessageBox.warning(self, "Gemini AI Error", f"{task_name} failed:\n{error_msg}")
+
+    def _on_ai_cancelled(
+        self, task_name: str, worker: Optional[GeminiWorker] = None
+    ):
+        if worker is not None and worker is not self._active_worker:
+            return
+        self._active_worker = None
+        self._set_ai_busy(False)
+        self._cleanup_temp_blind_png()
+        self.txt_ai_console.setPlainText(f"'{task_name}' cancelled by user.")
+
+    def closeEvent(self, event):
+        if self._active_worker is not None and self._active_worker.isRunning():
+            self._active_worker.cancel()
+            self._active_worker.wait(500)
+        for w in list(self._retired_workers):
+            if w.isRunning():
+                w.cancel()
+                w.wait(300)
+        super().closeEvent(event)
 
     def update_telemetry_ui(self, status, x_val, y_val):
         math_op = self.combo_math.currentText()

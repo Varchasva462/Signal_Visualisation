@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -49,6 +50,11 @@ VALID_TRANSFORMATIONS = (
     "Log(|X|)",
     "Derivative (dy/dx)",
 )
+THINKING_LEVELS = ("low", "medium", "high")
+
+
+class RequestCancelledError(Exception):
+    """Raised when an in-flight AI request is cancelled by the user."""
 
 
 def _default_env_path() -> str:
@@ -282,16 +288,33 @@ def list_available_gemini_models(api_key: str) -> List[str]:
     return deduped[:5]
 
 
-def _thinking_config_for_model(model_name: str) -> Optional[Dict[str, Any]]:
-    """Minimize hidden thinking tokens so Gemini responds quickly for JSON tasks."""
-    low = model_name.lower()
-    if "gemini-3" in low:
-        return {"thinkingLevel": "LOW"}
-    if "gemini-2.5" in low:
-        if "pro" in low:
-            return {"thinkingBudget": 128}
-        return {"thinkingBudget": 0}
+def _thinking_config_for_model(
+    model_name: str, thinking_level: str = "low"
+) -> Optional[Dict[str, Any]]:
+    """Map user-selected thinking level ('low'|'medium'|'high') to model-specific config."""
+    lvl = (thinking_level or "low").strip().lower()
+    if lvl not in THINKING_LEVELS:
+        lvl = "low"
+    low_name = model_name.lower()
+    if "gemini-3" in low_name:
+        return {"thinkingLevel": lvl.upper()}
+    if "gemini-2.5" in low_name:
+        if "pro" in low_name:
+            budgets = {"low": 128, "medium": 1024, "high": 4096}
+        else:
+            budgets = {"low": 0, "medium": 1024, "high": 4096}
+        return {"thinkingBudget": budgets[lvl]}
     return None
+
+
+def _request_limits_for_thinking(thinking_level: str) -> Tuple[int, int]:
+    """Return (timeout_seconds, max_output_tokens) scaled to thinking depth."""
+    lvl = (thinking_level or "low").strip().lower()
+    if lvl == "high":
+        return 55, 5000
+    if lvl == "medium":
+        return 30, 1800
+    return 18, 500
 
 
 def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Dict[str, Any]:
@@ -331,16 +354,26 @@ def call_gemini(
     user_prompt: str,
     image_path: Optional[str] = None,
     expect_json: bool = True,
+    thinking_level: str = "low",
+    cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[str, Optional[str], str]:
-    """Call Gemini generateContent REST API with low-latency config and automatic failover.
+    """Call Gemini generateContent REST API with thinking-level control, cancellation, and failover.
 
     Returns (response_text, optional_note, model_actually_used).
     """
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Request cancelled by user.")
+
     key = load_gemini_api_key(api_key)
     if not key:
         raise ValueError("Gemini API key is required.")
 
     gem_model = (model or "gemini-3.0-flash").strip()
+    timeout_s, max_out_tokens = _request_limits_for_thinking(thinking_level)
+
+    def _check_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Request cancelled by user.")
 
     def _send(
         target_model: str,
@@ -348,6 +381,7 @@ def call_gemini(
         use_json_mime: bool,
         use_thinking_cfg: bool,
     ) -> str:
+        _check_cancelled()
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{target_model}:generateContent?key={key}"
@@ -358,11 +392,11 @@ def call_gemini(
                 img_b64 = base64.b64encode(f.read()).decode("ascii")
             parts.append({"inlineData": {"mimeType": "image/png", "data": img_b64}})
 
-        gen_cfg: Dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": 500}
+        gen_cfg: Dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": max_out_tokens}
         if use_json_mime:
             gen_cfg["responseMimeType"] = "application/json"
         if use_thinking_cfg:
-            t_cfg = _thinking_config_for_model(target_model)
+            t_cfg = _thinking_config_for_model(target_model, thinking_level=thinking_level)
             if t_cfg:
                 gen_cfg["thinkingConfig"] = t_cfg
 
@@ -370,14 +404,15 @@ def call_gemini(
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
-        resp = _http_json(endpoint, payload=payload, timeout=18)
+        resp = _http_json(endpoint, payload=payload, timeout=timeout_s)
+        _check_cancelled()
         cands = resp.get("candidates", [])
         if not cands:
             raise RuntimeError("Gemini API returned no candidates.")
         return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", []))
 
     def _call_for_model(target_model: str) -> Tuple[str, Optional[str]]:
-        has_thinking = _thinking_config_for_model(target_model) is not None
+        has_thinking = _thinking_config_for_model(target_model, thinking_level=thinking_level) is not None
         try:
             return (
                 _send(
@@ -441,6 +476,8 @@ def call_gemini(
         text, note = _call_for_model(gem_model)
         return text, note, gem_model
     except Exception as exc:
+        if isinstance(exc, RequestCancelledError):
+            raise
         reason = _is_retryable_exc(exc)
         if not reason:
             raise
@@ -448,25 +485,33 @@ def call_gemini(
             _UNAVAILABLE_MODELS.add(gem_model)
 
         if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+            _check_cancelled()
             time.sleep(0.5)
+            _check_cancelled()
             try:
                 text, note = _call_for_model(gem_model)
                 return text, note, gem_model
             except Exception as retry_exc:
+                if isinstance(retry_exc, RequestCancelledError):
+                    raise
                 reason = _is_retryable_exc(retry_exc)
                 if not reason:
                     raise
 
+        _check_cancelled()
         live_models = list_available_gemini_models(key)
         for candidate in live_models:
             if candidate == gem_model:
                 continue
+            _check_cancelled()
             try:
                 text, note = _call_for_model(candidate)
                 switch_note = f"Switched from '{gem_model}' ({reason}) to '{candidate}'."
                 full_note = f"{switch_note} {note}".strip() if note else switch_note
                 return text, full_note, candidate
             except Exception as inner_exc:
+                if isinstance(inner_exc, RequestCancelledError):
+                    raise
                 if isinstance(inner_exc, urllib.error.HTTPError) and inner_exc.code == 404:
                     _UNAVAILABLE_MODELS.add(candidate)
                 if _is_retryable_exc(inner_exc):
@@ -534,6 +579,8 @@ def build_faults_from_prompt(
     time_min: float,
     time_max: float,
     amp_scale: float,
+    thinking_level: str = "low",
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Use Gemini API to translate any plain-English or math prompt into validated FaultBlocks."""
     key = load_gemini_api_key(api_key)
@@ -565,7 +612,14 @@ def build_faults_from_prompt(
     )
 
     raw, _, used_model = call_gemini(
-        key, model, system_prompt, user_prompt, image_path=None, expect_json=True
+        key,
+        model,
+        system_prompt,
+        user_prompt,
+        image_path=None,
+        expect_json=True,
+        thinking_level=thinking_level,
+        cancel_event=cancel_event,
     )
     try:
         parsed = extract_json_payload(raw)
@@ -577,7 +631,14 @@ def build_faults_from_prompt(
             "Fix the expression/JSON strictly using only allowed functions and variables x, t."
         )
         raw_retry, _, used_model = call_gemini(
-            key, used_model, system_prompt, repair_prompt, image_path=None, expect_json=True
+            key,
+            used_model,
+            system_prompt,
+            repair_prompt,
+            image_path=None,
+            expect_json=True,
+            thinking_level=thinking_level,
+            cancel_event=cancel_event,
         )
         faults = sanitize_fault_specs(extract_json_payload(raw_retry), time_min, time_max)
 
@@ -592,6 +653,8 @@ def diagnose_signal(
     baseline_values: Optional[np.ndarray] = None,
     image_path: Optional[str] = None,
     user_question: str = "",
+    thinking_level: str = "low",
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Run deterministic signal metrics and diagnose with Gemini (or offline DSP if no key)."""
     dsp_diag = offline_diagnosis(timestamps, values, baseline_values=baseline_values)
@@ -627,7 +690,14 @@ def diagnose_signal(
     )
 
     raw, vision_note, used_model = call_gemini(
-        key, model, system_prompt, user_prompt, image_path=image_path, expect_json=True
+        key,
+        model,
+        system_prompt,
+        user_prompt,
+        image_path=image_path,
+        expect_json=True,
+        thinking_level=thinking_level,
+        cancel_event=cancel_event,
     )
     parsed = extract_json_payload(raw)
     if not isinstance(parsed, dict):
@@ -678,16 +748,22 @@ class GeminiWorker(QThread):
 
     task_finished = pyqtSignal(str, dict)
     task_failed = pyqtSignal(str, str)
+    task_cancelled = pyqtSignal(str)
 
     def __init__(self, task_name: str, payload: Dict[str, Any], parent=None):
         super().__init__(parent)
         self.task_name = task_name
         self.payload = payload
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
 
     def run(self) -> None:
         try:
             api_key = self.payload.get("api_key", "")
-            model = self.payload.get("model", "gemini-2.5-flash")
+            model = self.payload.get("model", "gemini-3.0-flash")
+            thinking_level = self.payload.get("thinking_level", "low")
             if self.task_name == "health_check":
                 res = check_gemini_connection(api_key, model)
             elif self.task_name == "build_faults":
@@ -698,6 +774,8 @@ class GeminiWorker(QThread):
                     self.payload["time_min"],
                     self.payload["time_max"],
                     self.payload.get("amp_scale", 1.0),
+                    thinking_level=thinking_level,
+                    cancel_event=self.cancel_event,
                 )
             elif self.task_name == "diagnose":
                 res = diagnose_signal(
@@ -708,11 +786,21 @@ class GeminiWorker(QThread):
                     baseline_values=self.payload.get("baseline_values"),
                     image_path=self.payload.get("image_path"),
                     user_question=self.payload.get("user_question", ""),
+                    thinking_level=thinking_level,
+                    cancel_event=self.cancel_event,
                 )
             else:
                 raise ValueError(f"Unknown GeminiWorker task: {self.task_name}")
+            if self.cancel_event.is_set():
+                self.task_cancelled.emit(self.task_name)
+                return
             self.task_finished.emit(self.task_name, res)
+        except RequestCancelledError:
+            self.task_cancelled.emit(self.task_name)
         except urllib.error.HTTPError as exc:
+            if self.cancel_event.is_set():
+                self.task_cancelled.emit(self.task_name)
+                return
             detail = ""
             try:
                 detail = exc.read().decode("utf-8", errors="ignore")[:300]
@@ -720,4 +808,7 @@ class GeminiWorker(QThread):
                 pass
             self.task_failed.emit(self.task_name, f"HTTP {exc.code}: {detail or exc.reason}")
         except Exception as exc:
+            if self.cancel_event.is_set():
+                self.task_cancelled.emit(self.task_name)
+                return
             self.task_failed.emit(self.task_name, str(exc))

@@ -53,4 +53,8 @@ APP_STYLESHEET = """
     QCheckBox::indicator:checked { background-color: #2563eb; border-color: #2563eb; }
 
     QTextEdit#aiConsole { background-color: #0f172a; color: #e2e8f0; border: 2px solid #1e293b; border-radius: 8px; padding: 8px; font-family: 'Consolas', monospace; font-size: 12px; }
+
+    QSlider::groove:horizontal { border: 1px solid #cbd5e1; height: 6px; background: #e2e8f0; border-radius: 3px; }
+    QSlider::handle:horizontal { background: #2563eb; border: 1px solid #1d4ed8; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
+    QSlider::sub-page:horizontal { background: #60a5fa; border-radius: 3px; }
 """

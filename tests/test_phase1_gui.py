@@ -111,6 +111,40 @@ class TestPhase1GUI(unittest.TestCase):
             self.assertTrue(os.path.exists(png_p))
         self.assertTrue(self.win.triage_regions[0].isVisible())
 
+    def test_thinking_slider_and_cancel_request(self):
+        self.assertEqual(self.win._get_thinking_level(), "low")
+        self.win.slider_thinking.setValue(1)
+        self.assertEqual(self.win._get_thinking_level(), "medium")
+        self.assertIn("Medium", self.win.lbl_thinking.text())
+        self.win.slider_thinking.setValue(2)
+        self.assertEqual(self.win._get_thinking_level(), "high")
+        self.assertIn("High", self.win.lbl_thinking.text())
+
+        # Simulate active worker and verify Cancel immediately restores UI and ignores stale worker
+        class _DummyWorker:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel(self):
+                self.cancelled = True
+
+            def isRunning(self):
+                return False
+
+        dummy = _DummyWorker()
+        self.win._active_worker = dummy
+        self.win._set_ai_busy(True)
+        self.assertTrue(self.win.btn_cancel_ai.isEnabled())
+
+        self.win.cancel_ai_request()
+        self.assertTrue(dummy.cancelled)
+        self.assertFalse(self.win.btn_cancel_ai.isEnabled())
+        self.assertIn("cancelled", self.win.txt_ai_console.toPlainText().lower())
+
+        # Late finished signal from cancelled worker must be ignored
+        self.win._on_ai_finished("health_check", {"message": "stale"}, worker=dummy)
+        self.assertIn("cancelled", self.win.txt_ai_console.toPlainText().lower())
+
     def test_smart_csv_mapping_integration(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "arb.csv")

@@ -11,7 +11,10 @@ import pandas as pd
 
 from ai_client import (
     _UNAVAILABLE_MODELS,
+    RequestCancelledError,
+    _thinking_config_for_model,
     build_faults_from_prompt,
+    call_gemini,
     check_gemini_connection,
     clear_gemini_api_key_from_env,
     diagnose_signal,
@@ -499,6 +502,21 @@ class TestPhase2AI(unittest.TestCase):
         )
         models = list_available_gemini_models("AIzaFakeKey123")
         self.assertEqual(models, ["gemini-3.0-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"])
+
+    def test_thinking_config_levels_and_cancel_event(self):
+        import threading
+
+        self.assertEqual(_thinking_config_for_model("gemini-3.0-flash", "low"), {"thinkingLevel": "LOW"})
+        self.assertEqual(_thinking_config_for_model("gemini-3.0-flash", "high"), {"thinkingLevel": "HIGH"})
+        self.assertEqual(_thinking_config_for_model("gemini-2.5-flash", "low"), {"thinkingBudget": 0})
+        self.assertEqual(_thinking_config_for_model("gemini-2.5-flash", "medium"), {"thinkingBudget": 1024})
+        self.assertEqual(_thinking_config_for_model("gemini-2.5-pro", "low"), {"thinkingBudget": 128})
+        self.assertIsNone(_thinking_config_for_model("gemini-2.0-flash", "high"))
+
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(RequestCancelledError):
+            call_gemini("AIzaFakeKey123", "gemini-3.0-flash", "sys", "usr", cancel_event=ev)
 
 
 if __name__ == "__main__":

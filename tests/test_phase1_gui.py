@@ -190,27 +190,53 @@ class TestPhase1GUI(unittest.TestCase):
         self.win.mouse_moved((center_pos,))
         self.assertIn("Freq:", self.win.lbl_telemetry.text())
 
-    def test_fault_recipe_save_and_load(self):
+    def test_fault_preset_save_and_load_across_signals(self):
+        # Load a 60s temperature signal and save a fault preset from 24s-36s (40%-60%)
+        root_dir = os.path.dirname(os.path.dirname(__file__))
+        temp_csv = os.path.join(root_dir, "temperature_sensor_data.csv")
+        sine_csv = os.path.join(root_dir, "sine_wave_data.csv")
+        self.assertTrue(self.win.load_csv_from_path(temp_csv, auto_accept_mapping=True))
+
         b1 = self.win.fault_blocks[0]
-        b1.set_parameters("Bias", 2.5, 1.0, 3.0, active=True, record_history=True)
+        b1.set_parameters("Bias", 2.5, 24.0, 36.0, active=True, record_history=True)
         b2 = self.win.add_fault_block()
-        b2.set_parameters("Custom", 1.0, 4.0, 6.0, custom_expr="x + 0.5*sin(t)", active=True, record_history=True)
+        b2.set_parameters(
+            "Custom", 1.0, 12.0, 18.0, custom_expr="x + 0.5*sin(t)", active=True, record_history=True
+        )
         self.win.apply_faults()
 
         with tempfile.TemporaryDirectory() as tmp:
-            recipe_path = os.path.join(tmp, "test.faults.json")
-            self.win.save_fault_recipe_to_path(recipe_path)
-            self.assertTrue(os.path.exists(recipe_path))
+            preset_path = os.path.join(tmp, "test.faults.json")
+            self.win.save_fault_preset_to_path(preset_path)
+            self.assertTrue(os.path.exists(preset_path))
 
-            self.win.clear_all_fault_blocks(replot=True)
-            self.assertEqual(len(self.win.fault_blocks), 0)
-
-            loaded_count = self.win.load_fault_recipe_from_path(recipe_path)
+            # Load onto the 10s sine wave CSV: time windows must scale proportionally (24-36s -> 4-6s)
+            self.assertTrue(self.win.load_csv_from_path(sine_csv, auto_accept_mapping=True))
+            loaded_count = self.win.load_fault_preset_from_path(preset_path)
             self.assertEqual(loaded_count, 2)
             self.assertEqual(len(self.win.fault_blocks), 2)
-            self.assertEqual(self.win.fault_blocks[0].to_spec()["type"], "Bias")
-            self.assertEqual(self.win.fault_blocks[1].to_spec()["type"], "Custom")
-            self.assertEqual(self.win.fault_blocks[1].to_spec()["custom_expression"], "x + 0.5*sin(t)")
+            self.assertTrue(self.win.master_mask.any())
+
+            s0 = self.win.fault_blocks[0].to_spec()
+            self.assertEqual(s0["type"], "Bias")
+            self.assertAlmostEqual(s0["start_time"], 4.0, places=2)
+            self.assertAlmostEqual(s0["end_time"], 6.0, places=2)
+
+            s1 = self.win.fault_blocks[1].to_spec()
+            self.assertEqual(s1["type"], "Custom")
+            self.assertAlmostEqual(s1["start_time"], 2.0, places=2)
+            self.assertAlmostEqual(s1["end_time"], 3.0, places=2)
+            self.assertEqual(s1["custom_expression"], "x + 0.5*sin(t)")
+
+            # Saving an un-injected block (active=False) still activates when loaded on another CSV
+            self.win.fault_blocks[0].set_parameters("Drift", 0.3, 1.0, 3.0, active=False)
+            self.win.fault_blocks[1].set_parameters("Bias", 1.0, 5.0, 7.0, active=False)
+            draft_path = os.path.join(tmp, "draft.faults.json")
+            self.win.save_fault_preset_to_path(draft_path)
+            self.win.clear_all_fault_blocks(replot=True)
+            self.win.load_fault_preset_from_path(draft_path)
+            self.assertTrue(self.win.master_mask.any())
+            self.assertEqual(self.win.fault_blocks[0].input_custom.text(), "")
 
     def test_batch_dataset_export_and_evaluate(self):
         b1 = self.win.fault_blocks[0]

@@ -7,7 +7,7 @@ A desktop workbench built with PyQt6 and PyQtGraph for interactive sensor signal
 - **Smart CSV Loader (`csv_mapper.py`)**: Auto-detects arbitrary CSV headers, ISO-8601 timestamps, relative elapsed seconds, and numeric sensor columns with an interactive preview dialog when column mapping is ambiguous.
 - **Cascading Multi-Fault Injection (`fault_engine.py`)**: Stack, reorder, toggle, undo/redo, and combine `Bias`, `Gain`, `Drift`, `Stuck`, and `Custom` mathematical fault expressions over any time interval while keeping the original signal immutable.
 - **Signal Transformations & Live Telemetry (`main_window.py`)**: Inspect `Original Signal`, `Residual (Injected - Base)`, `FFT Spectrum (Hz)`, `Log(|Y|)`, `Log(|X|)`, and `Derivative (dy/dx)` with crosshair readouts and zoom/invert/grid controls.
-- **Fault Recipes (`*.faults.json`)**: Save and reload multi-fault configurations across signals with automatic timestamp clamping.
+- **Fault Presets (`*.faults.json`)**: Save and apply multi-fault configurations across signals with automatic relative time-window scaling.
 - **Secure Gemini AI Integration (`ai_client.py`)**:
   - Stores `GEMINI_API_KEY` in environment variables or a gitignored `.env` file (never written to source files or sample configs).
   - Curated Gemini model list with automatic model fallback, configurable **Thinking Level** slider (`Low`, `Medium`, `High`), and **Cancel Request** abort support.
@@ -20,7 +20,7 @@ A desktop workbench built with PyQt6 and PyQtGraph for interactive sensor signal
 ## Project Structure
 
 - `main.py` - Desktop application entry point (`python main.py`)
-- `main_window.py` - Main PyQt6 window, plotting, transforms, recipes, batch synthesis, and report export
+- `main_window.py` - Main PyQt6 window, plotting, transforms, fault presets, batch synthesis, and report export
 - `widgets.py` - Custom Qt widgets, `FaultBlock`, `CSVColumnMapperDialog`, and `BatchDatasetDialog`
 - `fault_engine.py` - Pure-Python/NumPy cascading fault math and sandboxed expression evaluator
 - `csv_mapper.py` - Flexible CSV schema inspector and DataFrame normalizer

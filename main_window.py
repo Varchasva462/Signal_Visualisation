@@ -237,20 +237,22 @@ class FaultInjectorGUI(QMainWindow):
         action_layout.addWidget(self.btn_export, stretch=1)
         action_layout.addWidget(self.btn_export_blind, stretch=1)
 
-        recipe_layout = QHBoxLayout()
-        recipe_layout.setSpacing(6)
-        self.btn_save_recipe = QPushButton("Save Recipe")
-        self.btn_save_recipe.setMinimumWidth(0)
-        self.btn_save_recipe.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
-        self.btn_save_recipe.clicked.connect(self.save_fault_recipe)
+        preset_layout = QHBoxLayout()
+        preset_layout.setSpacing(6)
+        self.btn_save_preset = QPushButton("Save Fault Preset")
+        self.btn_save_preset.setMinimumWidth(0)
+        self.btn_save_preset.setToolTip("Save current fault settings to a reusable .faults.json preset file")
+        self.btn_save_preset.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
+        self.btn_save_preset.clicked.connect(self.save_fault_preset)
 
-        self.btn_load_recipe = QPushButton("Load Recipe")
-        self.btn_load_recipe.setMinimumWidth(0)
-        self.btn_load_recipe.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
-        self.btn_load_recipe.clicked.connect(self.load_fault_recipe)
+        self.btn_load_preset = QPushButton("Load Fault Preset")
+        self.btn_load_preset.setMinimumWidth(0)
+        self.btn_load_preset.setToolTip("Apply a saved .faults.json preset onto the current signal")
+        self.btn_load_preset.setStyleSheet("background-color: #475569; font-size: 11px; padding: 5px;")
+        self.btn_load_preset.clicked.connect(self.load_fault_preset)
 
-        recipe_layout.addWidget(self.btn_save_recipe, stretch=1)
-        recipe_layout.addWidget(self.btn_load_recipe, stretch=1)
+        preset_layout.addWidget(self.btn_save_preset, stretch=1)
+        preset_layout.addWidget(self.btn_load_preset, stretch=1)
 
         self.math_pad = QWidget()
         math_layout = QGridLayout(self.math_pad)
@@ -329,7 +331,7 @@ class FaultInjectorGUI(QMainWindow):
         tools_layout.addWidget(self.btn_load)
         tools_layout.addWidget(self.scroll_area, stretch=1)
         tools_layout.addLayout(action_layout)
-        tools_layout.addLayout(recipe_layout)
+        tools_layout.addLayout(preset_layout)
         tools_layout.addWidget(QLabel("Global Math Pad (Custom Faults):"))
         tools_layout.addWidget(self.math_pad)
         tools_layout.addLayout(options_layout)
@@ -612,8 +614,8 @@ class FaultInjectorGUI(QMainWindow):
             self.btn_add_fault,
             self.btn_export,
             self.btn_export_blind,
-            self.btn_save_recipe,
-            self.btn_load_recipe,
+            self.btn_save_preset,
+            self.btn_load_preset,
             self.combo_plot_options,
             self.combo_math,
             self.btn_build_faults,
@@ -966,82 +968,143 @@ class FaultInjectorGUI(QMainWindow):
             f"Saved:\n• {png_path}\n• {csv_path}\n• {gt_path}",
         )
 
-    def save_fault_recipe(self):
+    def save_fault_preset(self):
         if self.df is None:
             return
         base_name = os.path.splitext(self.current_filename)[0] or "faults"
         default_path = os.path.join(self.current_file_dir, f"{base_name}.faults.json")
         file_path, _ = QFileDialog.getSaveFileName(
             self,
-            "Save Fault Recipe",
+            "Save Fault Preset",
             default_path,
-            "Fault Recipe Files (*.faults.json);;JSON Files (*.json)",
+            "Fault Preset Files (*.faults.json);;JSON Files (*.json)",
         )
         if file_path:
             if not file_path.lower().endswith(".json"):
                 file_path += ".faults.json"
-            self.save_fault_recipe_to_path(file_path)
-            QMessageBox.information(self, "Recipe Saved", f"Saved fault recipe to:\n{file_path}")
+            self.save_fault_preset_to_path(file_path)
+            QMessageBox.information(
+                self, "Fault Preset Saved", f"Saved fault preset to:\n{file_path}"
+            )
 
-    def save_fault_recipe_to_path(self, file_path: str) -> str:
+    def save_fault_preset_to_path(self, file_path: str) -> str:
         if self.df is None:
             raise ValueError("No signal loaded.")
+        src_min = float(self.df["Timestamp"].min())
+        src_max = float(self.df["Timestamp"].max())
+        src_span = max(src_max - src_min, 1e-9)
+
+        fault_entries: List[Dict[str, Any]] = []
+        for block in self.fault_blocks:
+            spec = block.to_spec()
+            st = float(spec["start_time"])
+            en = float(spec["end_time"])
+            spec["start_frac"] = round(max(0.0, min(1.0, (st - src_min) / src_span)), 6)
+            spec["end_frac"] = round(max(0.0, min(1.0, (en - src_min) / src_span)), 6)
+            fault_entries.append(spec)
+
         payload = {
             "source_file": self.current_filename,
+            "source_time_min": src_min,
+            "source_time_max": src_max,
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "faults": [block.to_spec() for block in self.fault_blocks],
+            "faults": fault_entries,
         }
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         return file_path
 
-    def load_fault_recipe(self):
+    def load_fault_preset(self):
         if self.df is None:
             return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Load Fault Recipe",
+            "Load Fault Preset",
             self.current_file_dir,
-            "Fault Recipe Files (*.faults.json *.json)",
+            "Fault Preset Files (*.faults.json *.json)",
         )
         if file_path:
             try:
-                count = self.load_fault_recipe_from_path(file_path)
+                count = self.load_fault_preset_from_path(file_path)
             except Exception as exc:
-                QMessageBox.critical(self, "Recipe Load Error", f"Failed to load recipe:\n{exc}")
+                QMessageBox.critical(
+                    self, "Preset Load Error", f"Failed to load fault preset:\n{exc}"
+                )
                 return
             QMessageBox.information(
-                self, "Recipe Loaded", f"Loaded {count} fault block(s) from:\n{file_path}"
+                self, "Fault Preset Loaded", f"Applied {count} fault block(s) from:\n{file_path}"
             )
 
-    def load_fault_recipe_from_path(self, file_path: str) -> int:
+    def load_fault_preset_from_path(self, file_path: str) -> int:
         if self.df is None:
-            raise ValueError("Load a CSV signal before loading a fault recipe.")
+            raise ValueError("Load a CSV signal before loading a fault preset.")
         with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        faults = data.get("faults") if isinstance(data, dict) else data
+        if isinstance(data, dict):
+            faults = data["faults"] if "faults" in data else data.get("injected_faults")
+        else:
+            faults = data
         if not isinstance(faults, list):
-            raise ValueError("Recipe JSON must contain a 'faults' list.")
+            raise ValueError("Preset JSON must contain a 'faults' list.")
 
+        dict_faults = [item for item in faults if isinstance(item, dict)]
         min_t = float(self.df["Timestamp"].min())
         max_t = float(self.df["Timestamp"].max())
+        cur_span = max(max_t - min_t, 1e-9)
+
+        src_min_raw = data.get("source_time_min") if isinstance(data, dict) else None
+        src_max_raw = data.get("source_time_max") if isinstance(data, dict) else None
+        if src_min_raw is not None and src_max_raw is not None:
+            src_min = float(src_min_raw)
+            src_max = float(src_max_raw)
+            src_span = max(src_max - src_min, 1e-9)
+            same_domain = (
+                abs(src_min - min_t) <= 0.02 * max(cur_span, src_span) + 1e-6
+                and abs(src_max - max_t) <= 0.02 * max(cur_span, src_span) + 1e-6
+            )
+            use_fractional = not same_domain
+        else:
+            src_min = min_t
+            src_max = max(
+                [float(item.get("end_time", max_t)) for item in dict_faults] + [max_t]
+            )
+            src_span = max(src_max - src_min, 1e-9)
+            out_of_bounds = any(
+                float(item.get("start_time", min_t)) >= max_t - 1e-9
+                or float(item.get("end_time", max_t)) <= min_t + 1e-9
+                or float(item.get("end_time", max_t)) > max_t + 1e-6
+                for item in dict_faults
+            )
+            use_fractional = out_of_bounds
+
+        any_active = any(bool(item.get("active", True)) for item in dict_faults)
         self.clear_all_fault_blocks(replot=False)
 
         loaded = 0
-        for item in faults:
-            if not isinstance(item, dict):
-                continue
+        for item in dict_faults:
             block = self.add_fault_block()
             if block is None:
                 continue
             f_type = str(item.get("type", "Bias"))
             mag = float(item.get("magnitude", 1.0))
-            st = max(min_t, min(max_t, float(item.get("start_time", min_t))))
-            en = max(min_t, min(max_t, float(item.get("end_time", max_t))))
+
+            if use_fractional:
+                st_frac = item.get("start_frac")
+                en_frac = item.get("end_frac")
+                if st_frac is None:
+                    st_frac = (float(item.get("start_time", src_min)) - src_min) / src_span
+                if en_frac is None:
+                    en_frac = (float(item.get("end_time", src_max)) - src_min) / src_span
+                st = min_t + max(0.0, min(1.0, float(st_frac))) * cur_span
+                en = min_t + max(0.0, min(1.0, float(en_frac))) * cur_span
+            else:
+                st = max(min_t, min(max_t, float(item.get("start_time", min_t))))
+                en = max(min_t, min(max_t, float(item.get("end_time", max_t))))
+
             if st > en:
                 st, en = en, st
-            expr = str(item.get("custom_expression", ""))
-            active = bool(item.get("active", True))
+            expr = str(item.get("custom_expression") or "")
+            active = bool(item.get("active", True)) if any_active else True
             block.set_parameters(
                 f_type, mag, st, en, custom_expr=expr, active=active, record_history=True
             )
@@ -1336,7 +1399,7 @@ class FaultInjectorGUI(QMainWindow):
         else:
             lines.append("- None")
 
-        lines.extend(["", "## Injected Fault Recipe (Ground Truth)"])
+        lines.extend(["", "## Injected Faults (Ground Truth)"])
         if active_specs:
             for s in active_specs:
                 detail = (

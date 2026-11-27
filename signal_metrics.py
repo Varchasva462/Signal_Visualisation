@@ -101,14 +101,43 @@ def detect_step_jumps(
     return deduped[:10]
 
 
+def _destep_isolated_jumps(
+    timestamps: np.ndarray, values: np.ndarray, z_thresh: float = 5.0
+) -> np.ndarray:
+    """Remove isolated step discontinuities before sliding-window drift/variance/burst checks."""
+    if len(values) < 12:
+        return values
+    diffs = np.diff(values)
+    med = float(np.median(diffs))
+    scale = 1.4826 * float(np.median(np.abs(diffs - med)))
+    if scale < 1e-9:
+        return values
+    scores = np.abs(diffs - med) / scale
+    jump_idxs = np.where(scores > z_thresh)[0]
+    if len(jump_idxs) == 0:
+        return values
+
+    clean_diffs = diffs.copy()
+    n_d = len(diffs)
+    for idx in jump_idxs:
+        lo = max(0, idx - 3)
+        hi = min(n_d, idx + 4)
+        # Only remove isolated step edges, preserving multi-sample oscillatory bursts
+        if int(np.sum(scores[lo:hi] > z_thresh)) <= 2:
+            clean_diffs[idx] = med
+    return np.concatenate(([values[0]], values[0] + np.cumsum(clean_diffs)))
+
+
 def detect_drift_segments(
-    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.1
+    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.05
 ) -> List[Dict[str, Any]]:
-    n = len(values)
+    y_work = _destep_isolated_jumps(timestamps, values)
+    n = len(y_work)
     if n < 25:
         return []
-    win = max(12, min(n // 4, int(n * window_frac)))
-    step = max(2, win // 3)
+    win = max(12, min(n // 10, int(n * window_frac)))
+    step = max(2, win // 4)
+    trim = win // 4
     dt = max(float(np.median(np.diff(timestamps))), 1e-6)
 
     slopes, bounds = [], []
@@ -117,16 +146,18 @@ def detect_drift_segments(
         t_seg = timestamps[start:end] - timestamps[start]
         if np.ptp(t_seg) <= 1e-9:
             continue
-        slope, _ = np.polyfit(t_seg, values[start:end], 1)
+        slope, _ = np.polyfit(t_seg, y_work[start:end], 1)
         slopes.append(float(slope))
-        bounds.append((float(timestamps[start]), float(timestamps[end - 1])))
+        bounds.append((float(timestamps[start + trim]), float(timestamps[end - 1 - trim])))
 
     if len(slopes) < 3:
         return []
     slopes_arr = np.asarray(slopes)
     med_slope = float(np.median(slopes_arr))
     mad_slope = float(np.median(np.abs(slopes_arr - med_slope))) * 1.4826
-    baseline_spread = max(float(np.std(values)) / max(float(timestamps[-1] - timestamps[0]), dt), 1e-6)
+    baseline_spread = max(
+        float(np.std(y_work)) / max(float(timestamps[-1] - timestamps[0]), dt), 1e-6
+    )
     thresh = max(mad_slope * 3.5, baseline_spread * 2.5)
 
     flagged = [
@@ -138,87 +169,114 @@ def detect_drift_segments(
         for s, (st, en) in zip(slopes, bounds)
         if abs(s - med_slope) > thresh
     ]
-    return _merge_intervals(flagged, gap_tol=dt * step * 1.5)
+    return _merge_intervals(flagged, gap_tol=dt * step * 2.0)
 
 
 def detect_variance_changes(
-    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.08
+    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.04
 ) -> List[Dict[str, Any]]:
-    n = len(values)
+    y_work = _destep_isolated_jumps(timestamps, values)
+    n = len(y_work)
     if n < 25:
         return []
-    win = max(10, min(n // 5, int(n * window_frac)))
-    step = max(2, win // 3)
+    win = max(10, min(n // 12, int(n * window_frac)))
+    step = max(2, win // 4)
+    trim = win // 4
     dt = max(float(np.median(np.diff(timestamps))), 1e-6)
 
     stds, bounds = [], []
     for start in range(0, n - win + 1, step):
         end = start + win
-        y_seg = values[start:end]
+        y_seg = y_work[start:end]
         t_seg = timestamps[start:end] - timestamps[start]
-        # Detrend local linear slope so smooth curves (thermal/discharge) do not trigger false Gain alerts
-        if np.ptp(t_seg) > 1e-9:
+        # Detrend local quadratic curve so smooth oscillatory/thermal/discharge arcs do not trigger false alerts
+        if np.ptp(t_seg) > 1e-9 and len(y_seg) >= 6:
+            coeffs = np.polyfit(t_seg, y_seg, 2)
+            y_res = y_seg - np.polyval(coeffs, t_seg)
+        elif np.ptp(t_seg) > 1e-9:
             slope, intercept = np.polyfit(t_seg, y_seg, 1)
             y_res = y_seg - (slope * t_seg + intercept)
         else:
             y_res = y_seg - np.mean(y_seg)
         stds.append(float(np.std(y_res)))
-        bounds.append((float(timestamps[start]), float(timestamps[end - 1])))
+        bounds.append((float(timestamps[start + trim]), float(timestamps[end - 1 - trim])))
 
     if len(stds) < 3:
         return []
-    med_std = float(np.median(stds))
-    if med_std < 1e-6:
+    stds_arr = np.asarray(stds)
+    med_std = float(np.median(stds_arr))
+    sig_ptp = float(np.ptp(y_work)) if len(y_work) else 0.0
+    noise_floor = max(sig_ptp * 0.003, 1e-6)
+    if float(np.max(stds_arr)) < noise_floor:
         return []
+    # Guard against bimodal signals where >40% high-variance bursts inflate med_std
+    quiet_ref = float(np.percentile(stds_arr, 35))
+    raw_amp_ref = quiet_ref if (quiet_ref > 1e-6 and med_std / quiet_ref > 1.8) else med_std
+    amp_ref = max(raw_amp_ref, noise_floor)
+    att_ref = min(med_std, quiet_ref * 1.15) if quiet_ref > 1e-6 else med_std
 
     flagged = []
     for s, (st, en) in zip(stds, bounds):
-        ratio = s / med_std
-        if ratio >= 1.48 or ratio <= 0.50:
+        amp_ratio = s / amp_ref
+        att_ratio = (s / att_ref) if med_std >= noise_floor else 1.0
+        if amp_ratio >= 1.65:
             flagged.append(
                 {
                     "start_time": round(st, 4),
                     "end_time": round(en, 4),
-                    "std_ratio": round(ratio, 2),
-                    "kind": "amplified_or_noisy" if ratio >= 1.48 else "attenuated",
+                    "std_ratio": round(amp_ratio, 2),
+                    "kind": "amplified_or_noisy",
                 }
             )
-    return _merge_intervals(flagged, gap_tol=dt * step * 1.5)
+        elif att_ratio <= 0.42:
+            flagged.append(
+                {
+                    "start_time": round(st, 4),
+                    "end_time": round(en, 4),
+                    "std_ratio": round(att_ratio, 2),
+                    "kind": "attenuated",
+                }
+            )
+    return _merge_intervals(flagged, gap_tol=dt * step * 2.0)
 
 
 def detect_harmonic_bursts(
-    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.08
+    timestamps: np.ndarray, values: np.ndarray, window_frac: float = 0.04
 ) -> List[Dict[str, Any]]:
-    timestamps, values = _ensure_uniform_grid(timestamps, values)
-    n = len(values)
+    timestamps, y_work = _ensure_uniform_grid(timestamps, _destep_isolated_jumps(timestamps, values))
+    n = len(y_work)
     if n < 30:
         return []
-    win = max(12, min(n // 5, int(n * window_frac)))
-    step = max(2, win // 3)
+    win = max(12, min(n // 12, int(n * window_frac)))
+    step = max(2, win // 4)
+    trim = win // 4
     dt = max(float(np.median(np.diff(timestamps))), 1e-6)
 
     curvs, bounds = [], []
     for start in range(0, n - win + 1, step):
         end = start + win
-        curvs.append(float(np.std(np.diff(values[start:end], n=2))))
-        bounds.append((float(timestamps[start]), float(timestamps[end - 1])))
+        curvs.append(float(np.std(np.diff(y_work[start:end], n=2))))
+        bounds.append((float(timestamps[start + trim]), float(timestamps[end - 1 - trim])))
 
     if len(curvs) < 3:
         return []
-    med_curv = float(np.median(curvs))
+    curvs_arr = np.asarray(curvs)
+    med_curv = float(np.median(curvs_arr))
     if med_curv < 1e-9:
         return []
+    quiet_curv = float(np.percentile(curvs_arr, 35))
+    ref_curv = quiet_curv if (quiet_curv > 1e-9 and med_curv / quiet_curv > 1.8) else med_curv
 
     flagged = [
         {
             "start_time": round(st, 4),
             "end_time": round(en, 4),
-            "curvature_ratio": round(c / med_curv, 2),
+            "curvature_ratio": round(c / ref_curv, 2),
         }
         for c, (st, en) in zip(curvs, bounds)
-        if (c / med_curv) >= 1.85
+        if (c / ref_curv) >= 2.1
     ]
-    return _merge_intervals(flagged, gap_tol=dt * step * 1.5)
+    return _merge_intervals(flagged, gap_tol=dt * step * 2.0)
 
 
 def analyze_signal(
@@ -375,17 +433,33 @@ def offline_diagnosis(
 
     jumps = rep["step_jumps"]
     dt = max(float(rep["stats"]["dt_median"]), 1e-4)
-    for idx in range(0, len(jumps), 2):
+    # Skip unpaired trailing step jumps that merely mark recovery at the end of an already-detected fault
+    non_step_ivs = [
+        (float(r["start_time"]), float(r["end_time"]))
+        for r in regions
+    ]
+    idx = 0
+    while idx < len(jumps):
         j1 = jumps[idx]
         if idx + 1 < len(jumps):
-            st, en = j1["time"], jumps[idx + 1]["time"]
+            j2 = jumps[idx + 1]
+            st, en = j1["time"], j2["time"]
             reason = f"Step ({j1['delta']:+.3f}) at {st}s and recovery at {en}s."
+            hyps.append({"type": "Bias / Step", "start_time": round(st, 4), "end_time": round(en, 4), "reason": reason})
+            regions.append({"start_time": round(st, 4), "end_time": round(en, 4), "label": "Step/Bias"})
+            idx += 2
         else:
-            st = max(float(timestamps[0]), j1["time"] - dt * 2)
-            en = min(float(timestamps[-1]), j1["time"] + dt * 10)
-            reason = f"Step discontinuity ({j1['delta']:+.3f}) near {j1['time']}s."
-        hyps.append({"type": "Bias / Step", "start_time": round(st, 4), "end_time": round(en, 4), "reason": reason})
-        regions.append({"start_time": round(st, 4), "end_time": round(en, 4), "label": "Step/Bias"})
+            already_covered = any(
+                (iv_st - dt * 5) <= j1["time"] <= (iv_en + dt * 5)
+                for iv_st, iv_en in non_step_ivs
+            )
+            if not already_covered:
+                st = max(float(timestamps[0]), j1["time"] - dt * 2)
+                en = min(float(timestamps[-1]), j1["time"] + dt * 10)
+                reason = f"Step discontinuity ({j1['delta']:+.3f}) near {j1['time']}s."
+                hyps.append({"type": "Bias / Step", "start_time": round(st, 4), "end_time": round(en, 4), "reason": reason})
+                regions.append({"start_time": round(st, 4), "end_time": round(en, 4), "label": "Step/Bias"})
+            idx += 1
 
     base_cmp = rep.get("baseline_comparison")
     if base_cmp and base_cmp.get("modified_sample_fraction", 0.0) > 0:

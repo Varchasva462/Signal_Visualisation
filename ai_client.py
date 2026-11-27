@@ -769,6 +769,8 @@ def diagnose_signal(
         "the current signal differs from the loaded Base Data baseline — you MUST classify 'status' as 'Faulty', "
         "explain how it differs from the baseline (e.g. amplitude/frequency/waveform replacement, offset, drift, stuck), "
         "and include the affected intervals from 'deviation_intervals' in 'highlight_regions'.\n"
+        "When a blind waveform PNG is attached, refine 'highlight_regions' start_time/end_time to match the sharp "
+        "visible step/ramp/flatline onset and recovery edges rather than over-wide sliding-window bounds.\n"
         "Return strict JSON with keys:\n"
         '  "status": "Normal" | "Faulty" | "Uncertain",\n'
         '  "confidence": "High" | "Medium" | "Low",\n'

@@ -83,7 +83,11 @@ class FaultBlock(QFrame):
         self.spin_mag.setValue(2.0)
 
         self.input_custom = QLineEdit()
-        self.input_custom.setPlaceholderText("e.g. x + 5*sin(t) or where(t<1, 2*sin(t), tan(t))")
+        self.input_custom.setPlaceholderText("Formula: x=value, t=time | e.g. x + 2*sin(t)")
+        self.input_custom.setToolTip(
+            "Variables: x (sensor value), t (time in seconds).\n"
+            "Functions: sin, cos, tan, sqrt, abs, exp, log, ln, where(cond, a, b)"
+        )
         self.input_custom.setMinimumWidth(0)
         self.input_custom.setVisible(False)
 

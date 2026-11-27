@@ -189,9 +189,9 @@ def detect_variance_changes(
         end = start + win
         y_seg = y_work[start:end]
         t_seg = timestamps[start:end] - timestamps[start]
-        # Detrend local quadratic curve so smooth oscillatory/thermal/discharge arcs do not trigger false alerts
-        if np.ptp(t_seg) > 1e-9 and len(y_seg) >= 6:
-            coeffs = np.polyfit(t_seg, y_seg, 2)
+        # Detrend local cubic curve so smooth oscillatory/thermal/discharge arcs do not trigger false alerts
+        if np.ptp(t_seg) > 1e-9 and len(y_seg) >= 8:
+            coeffs = np.polyfit(t_seg, y_seg, 3)
             y_res = y_seg - np.polyval(coeffs, t_seg)
         elif np.ptp(t_seg) > 1e-9:
             slope, intercept = np.polyfit(t_seg, y_seg, 1)
@@ -206,12 +206,12 @@ def detect_variance_changes(
     stds_arr = np.asarray(stds)
     med_std = float(np.median(stds_arr))
     sig_ptp = float(np.ptp(y_work)) if len(y_work) else 0.0
-    noise_floor = max(sig_ptp * 0.003, 1e-6)
+    noise_floor = max(sig_ptp * 0.005, 1e-6)
     if float(np.max(stds_arr)) < noise_floor:
         return []
     # Guard against bimodal signals where >40% high-variance bursts inflate med_std
     quiet_ref = float(np.percentile(stds_arr, 35))
-    raw_amp_ref = quiet_ref if (quiet_ref > 1e-6 and med_std / quiet_ref > 1.8) else med_std
+    raw_amp_ref = quiet_ref if (quiet_ref > 1e-6 and med_std / quiet_ref > 2.2) else med_std
     amp_ref = max(raw_amp_ref, noise_floor)
     att_ref = min(med_std, quiet_ref * 1.15) if quiet_ref > 1e-6 else med_std
 
@@ -255,17 +255,20 @@ def detect_harmonic_bursts(
     curvs, bounds = [], []
     for start in range(0, n - win + 1, step):
         end = start + win
-        curvs.append(float(np.std(np.diff(y_work[start:end], n=2))))
+        curvs.append(float(np.std(np.diff(y_work[start:end], n=3))))
         bounds.append((float(timestamps[start + trim]), float(timestamps[end - 1 - trim])))
 
     if len(curvs) < 3:
         return []
     curvs_arr = np.asarray(curvs)
     med_curv = float(np.median(curvs_arr))
-    if med_curv < 1e-9:
+    sig_ptp = float(np.ptp(y_work)) if len(y_work) else 0.0
+    curv_floor = max(sig_ptp * 0.0005, 1e-9)
+    if float(np.max(curvs_arr)) < curv_floor:
         return []
     quiet_curv = float(np.percentile(curvs_arr, 35))
-    ref_curv = quiet_curv if (quiet_curv > 1e-9 and med_curv / quiet_curv > 1.8) else med_curv
+    raw_ref = quiet_curv if (quiet_curv > 1e-9 and med_curv / quiet_curv > 2.2) else med_curv
+    ref_curv = max(raw_ref, curv_floor)
 
     flagged = [
         {
@@ -274,7 +277,7 @@ def detect_harmonic_bursts(
             "curvature_ratio": round(c / ref_curv, 2),
         }
         for c, (st, en) in zip(curvs, bounds)
-        if (c / ref_curv) >= 2.1
+        if (c / ref_curv) >= 2.2
     ]
     return _merge_intervals(flagged, gap_tol=dt * step * 2.0)
 

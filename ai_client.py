@@ -224,25 +224,124 @@ def _http_json(
         return json.loads(body) if body else {}
 
 
+def _escape_newlines_in_json_strings(text: str) -> str:
+    """Escape raw unescaped newlines inside JSON string literals."""
+    out: List[str] = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = not in_str
+            continue
+        if in_str and ch == "\n":
+            out.append("\\n")
+            continue
+        if in_str and ch == "\r":
+            out.append("\\r")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _close_truncated_json(text: str) -> Optional[Any]:
+    """Attempt to recover a truncated JSON object/array by trimming tail and closing brackets."""
+    s = re.sub(r",\s*([}\]])", r"\1", _escape_newlines_in_json_strings(text.strip()))
+    # Try cutting back progressively at commas/braces up to 80 steps when truncated mid-token
+    for trim_idx in [len(s)] + [m.start() for m in list(re.finditer(r"[,}\]]", s))[-40:][::-1]]:
+        frag = s[:trim_idx].rstrip().rstrip(",")
+        if not frag:
+            continue
+        stack: List[str] = []
+        in_str = False
+        esc = False
+        for ch in frag:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str:
+                if ch == "{":
+                    stack.append("}")
+                elif ch == "[":
+                    stack.append("]")
+                elif ch in ("}", "]") and stack and stack[-1] == ch:
+                    stack.pop()
+        if in_str:
+            continue
+        repaired = re.sub(r",\s*([}\]])", r"\1", frag + "".join(reversed(stack)))
+        try:
+            return json.loads(repaired)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def extract_json_payload(raw_text: str) -> Any:
-    """Extract JSON object/array from Gemini output (stripping markdown fences if present)."""
+    """Extract and repair JSON object/array from Gemini output."""
     cleaned = raw_text.strip()
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
     if fence:
         cleaned = fence.group(1).strip()
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        pass
+    elif cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+
+    for candidate in (
+        cleaned,
+        re.sub(r",\s*([}\]])", r"\1", cleaned),
+        re.sub(r",\s*([}\]])", r"\1", _escape_newlines_in_json_strings(cleaned)),
+    ):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
     obj_i, arr_i = cleaned.find("{"), cleaned.find("[")
     starts = [i for i in (obj_i, arr_i) if i != -1]
     if not starts:
         raise ValueError(f"Gemini response did not contain JSON: {raw_text[:200]}")
+
     start = min(starts)
-    end = cleaned.rfind("}" if cleaned[start] == "{" else "]")
-    if end <= start:
-        raise ValueError(f"Malformed JSON in Gemini response: {raw_text[:200]}")
-    return json.loads(cleaned[start : end + 1])
+    sub = cleaned[start:]
+
+    # Handle trailing commentary after a complete JSON value
+    try:
+        parsed_obj, _ = json.JSONDecoder().raw_decode(sub)
+        return parsed_obj
+    except json.JSONDecodeError:
+        pass
+
+    end = sub.rfind("}" if sub[0] == "{" else "]")
+    if end > 0:
+        sliced = sub[: end + 1]
+        for candidate in (
+            sliced,
+            re.sub(r",\s*([}\]])", r"\1", sliced),
+            re.sub(r",\s*([}\]])", r"\1", _escape_newlines_in_json_strings(sliced)),
+        ):
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                pass
+
+    recovered = _close_truncated_json(sub)
+    if recovered is not None:
+        return recovered
+
+    raise ValueError(f"Malformed JSON in Gemini response: {raw_text[:200]}")
 
 
 def list_available_gemini_models(api_key: str) -> List[str]:
@@ -313,8 +412,8 @@ def _request_limits_for_thinking(thinking_level: str) -> Tuple[int, int]:
     if lvl == "high":
         return 55, 5000
     if lvl == "medium":
-        return 30, 1800
-    return 18, 500
+        return 38, 2800
+    return 25, 1600
 
 
 def check_gemini_connection(api_key: str, model: str = "gemini-3.0-flash") -> Dict[str, Any]:
@@ -677,7 +776,8 @@ def diagnose_signal(
         '  "fault_hypotheses": [{"type": "...", "start_time": 0.0, "end_time": 1.0, "reason": "..."}],\n'
         '  "highlight_regions": [{"start_time": 0.0, "end_time": 1.0, "label": "..."}],\n'
         '  "recommended_transformation": one of ("Original Signal", "Log(|Y|)", "Log(|X|)", "Derivative (dy/dx)"),\n'
-        '  "transformation_reason": concise string.'
+        '  "transformation_reason": concise string.\n'
+        "Output compact single-line valid JSON with no trailing commas. Keep summary/reasons brief (< 25 words)."
     )
     compact_report = {
         k: v
@@ -699,9 +799,18 @@ def diagnose_signal(
         thinking_level=thinking_level,
         cancel_event=cancel_event,
     )
-    parsed = extract_json_payload(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("Gemini diagnostic response must be a JSON object.")
+    try:
+        parsed = extract_json_payload(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Gemini diagnostic response must be a JSON object.")
+    except (ValueError, json.JSONDecodeError) as parse_exc:
+        fallback = dict(dsp_diag)
+        fallback["model_used"] = used_model
+        fallback["provider"] = f"Offline DSP Fallback (repaired from invalid AI JSON)"
+        fallback["vision_note"] = (
+            f"{vision_note} | " if vision_note else ""
+        ) + f"Gemini JSON parse fallback: {parse_exc}"
+        return fallback
 
     rec_tx = parsed.get("recommended_transformation", dsp_diag["recommended_transformation"])
     if rec_tx not in VALID_TRANSFORMATIONS:
@@ -761,7 +870,7 @@ def diagnose_vision_only(
     thinking_level: str = "low",
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
-    """Evaluate strictly from the blind waveform PNG without DSP numerical metrics (for ablation)."""
+    """Evaluate strictly from the blind waveform PNG without DSP numerical metrics."""
     key = load_gemini_api_key(api_key)
     if not key:
         raise ValueError("Gemini API key is required for Vision-Only evaluation.")
@@ -771,14 +880,15 @@ def diagnose_vision_only(
     system_prompt = (
         "You are a visual sensor waveform fault analyst. Inspect ONLY the attached waveform plot image.\n"
         "Determine whether the waveform looks Normal or Faulty, estimate approximate anomalous time intervals "
-        "from the x-axis ticks if visible, and return strict JSON with keys:\n"
+        "from the x-axis ticks if visible, and return strict compact JSON with keys:\n"
         '  "status": "Normal" | "Faulty" | "Uncertain",\n'
         '  "confidence": "High" | "Medium" | "Low",\n'
         '  "summary": concise visual observation,\n'
         '  "fault_hypotheses": [{"type": "...", "start_time": 0.0, "end_time": 1.0, "reason": "..."}],\n'
         '  "highlight_regions": [{"start_time": 0.0, "end_time": 1.0, "label": "..."}],\n'
         '  "recommended_transformation": one of ("Original Signal", "Log(|Y|)", "Log(|X|)", "Derivative (dy/dx)"),\n'
-        '  "transformation_reason": concise string.'
+        '  "transformation_reason": concise string.\n'
+        "Output compact single-line valid JSON with no trailing commas. Keep text brief (< 25 words)."
     )
     raw, vision_note, used_model = call_gemini(
         key,

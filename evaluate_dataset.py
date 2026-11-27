@@ -157,13 +157,25 @@ def evaluate_dataset_folder(
         png_path = f"{stem}_blind.png"
 
         if norm_mode == "vision":
-            diag = diagnose_vision_only(
-                key,
-                model,
-                png_path,
-                thinking_level=thinking_level,
-                cancel_event=cancel_event,
-            )
+            try:
+                diag = diagnose_vision_only(
+                    key,
+                    model,
+                    png_path,
+                    thinking_level=thinking_level,
+                    cancel_event=cancel_event,
+                )
+            except RequestCancelledError:
+                raise
+            except Exception as exc:
+                diag = {
+                    "status": "Uncertain",
+                    "confidence": "Low",
+                    "summary": f"[Vision fallback after error: {exc}]",
+                    "fault_hypotheses": [],
+                    "highlight_regions": [],
+                    "provider": "Vision Fallback",
+                }
         else:
             timestamps, values = _load_sample_signal(gt_path, gt_meta, dataset_dir)
             if timestamps is None or values is None:
@@ -175,16 +187,23 @@ def evaluate_dataset_folder(
                 diag["provider"] = "Offline DSP"
             else:
                 use_png = png_path if os.path.isfile(png_path) else None
-                diag = diagnose_signal(
-                    key,
-                    model,
-                    timestamps,
-                    values,
-                    baseline_values=None,
-                    image_path=use_png,
-                    thinking_level=thinking_level,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    diag = diagnose_signal(
+                        key,
+                        model,
+                        timestamps,
+                        values,
+                        baseline_values=None,
+                        image_path=use_png,
+                        thinking_level=thinking_level,
+                        cancel_event=cancel_event,
+                    )
+                except RequestCancelledError:
+                    raise
+                except Exception as exc:
+                    diag = offline_diagnosis(timestamps, values, baseline_values=None)
+                    diag["provider"] = "Offline DSP Fallback"
+                    diag["summary"] = f"[DSP fallback after AI error: {exc}] {diag.get('summary', '')}"
 
         gt_faulty = bool(gt_meta.get("is_faulty", False))
         pred_status = str(diag.get("status", "Uncertain")).strip().lower()
@@ -308,7 +327,7 @@ def compare_modes_on_dataset(
     thinking_level: str = "low",
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
-    """Run 3-mode ablation benchmark (DSP Only vs Vision-Only PNG vs Hybrid DSP+PNG)."""
+    """Run 3-mode comparison benchmark (DSP Only vs Vision-Only PNG vs Hybrid DSP+PNG)."""
     key = load_gemini_api_key(api_key)
     modes_to_run = ["dsp", "vision", "hybrid"] if key else ["dsp"]
     results: Dict[str, Any] = {}
@@ -339,8 +358,8 @@ def compare_modes_on_dataset(
             }
         )
 
-    ablation_json = os.path.join(dataset_dir, "ablation_comparison.json")
-    ablation_csv = os.path.join(dataset_dir, "ablation_comparison.csv")
+    comparison_json = os.path.join(dataset_dir, "mode_comparison.json")
+    comparison_csv = os.path.join(dataset_dir, "mode_comparison.csv")
     payload = {
         "dataset_dir": os.path.abspath(dataset_dir),
         "modes_evaluated": modes_to_run,
@@ -350,12 +369,12 @@ def compare_modes_on_dataset(
             if key
             else "No GEMINI_API_KEY configured; ran DSP Only. Configure key to include Vision & Hybrid."
         ),
-        "ablation_json": ablation_json,
-        "ablation_csv": ablation_csv,
+        "comparison_json": comparison_json,
+        "comparison_csv": comparison_csv,
     }
-    with open(ablation_json, "w", encoding="utf-8") as f:
+    with open(comparison_json, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    with open(ablation_csv, "w", newline="", encoding="utf-8") as f:
+    with open(comparison_csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
             f,
             fieldnames=[
@@ -379,16 +398,16 @@ def compare_modes_on_dataset(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Quantitative Evaluator & 3-Mode Ablation Benchmark (*_gt.json + *_blind.png)."
+        description="Quantitative Evaluator & 3-Mode Comparison (*_gt.json + *_blind.png)."
     )
     parser.add_argument("--dataset", required=True, help="Path to exported synthetic dataset directory")
-    parser.add_argument("--mode", default="dsp", choices=list(EVAL_MODES) + ["ablate"])
+    parser.add_argument("--mode", default="dsp", choices=list(EVAL_MODES) + ["compare", "ablate"])
     parser.add_argument("--model", default="gemini-3.0-flash", help="Gemini model name")
     parser.add_argument("--api-key", default="", help="Gemini API key (or set GEMINI_API_KEY)")
     parser.add_argument("--thinking", default="low", choices=["low", "medium", "high"])
     args = parser.parse_args()
 
-    if args.mode == "ablate":
+    if args.mode in ("compare", "ablate"):
         out = compare_modes_on_dataset(
             args.dataset, api_key=args.api_key, model=args.model, thinking_level=args.thinking
         )

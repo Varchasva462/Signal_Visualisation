@@ -55,6 +55,25 @@ class TestPhase2AI(unittest.TestCase):
         parsed = extract_json_payload(raw)
         self.assertEqual(parsed["status"], "Faulty")
 
+        # Trailing comma + raw newline inside string + truncated tail must still parse cleanly
+        malformed = (
+            '{\n  "status": "Faulty",\n  "summary": "Line one\nLine two",\n'
+            '  "highlight_regions": [{"start_time": 1.0, "end_time": 2.0, "label": "Bias",},],\n'
+            '  "fault_hypotheses": [{"type": "Bias", "start_time": 1.0'
+        )
+        repaired = extract_json_payload(malformed)
+        self.assertEqual(repaired["status"], "Faulty")
+        self.assertEqual(len(repaired["highlight_regions"]), 1)
+
+    @patch("ai_client.urllib.request.urlopen")
+    def test_diagnose_signal_falls_back_to_dsp_on_unparseable_json(self, mock_urlopen):
+        mock_urlopen.return_value = _FakeHTTPResponse(
+            {"candidates": [{"content": {"parts": [{"text": "Not valid JSON at all!"}]}}]}
+        )
+        res = diagnose_signal("AIzaFakeKey123", "gemini-3.5-flash-lite", self.t, self.y, baseline_values=self.y)
+        self.assertEqual(res["status"], "Normal")
+        self.assertIn("Fallback", res["provider"])
+
     def test_offline_diagnosis_detects_stuck_and_normal(self):
         normal = offline_diagnosis(self.t, self.y, baseline_values=self.y)
         self.assertEqual(normal["status"], "Normal")

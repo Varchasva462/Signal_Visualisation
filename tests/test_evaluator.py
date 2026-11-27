@@ -128,10 +128,30 @@ class TestEvaluator(unittest.TestCase):
             )
             self.assertEqual(out["modes_evaluated"], ["dsp", "vision", "hybrid"])
             self.assertEqual(len(out["comparison"]), 3)
-            self.assertTrue(os.path.exists(out["ablation_json"]))
-            self.assertTrue(os.path.exists(out["ablation_csv"]))
+            self.assertTrue(os.path.exists(out["comparison_json"]))
+            self.assertTrue(os.path.exists(out["comparison_csv"]))
             for row in out["comparison"]:
                 self.assertEqual(row["f1_score"], 1.0)
+
+    @patch("evaluate_dataset.diagnose_signal")
+    def test_evaluate_hybrid_resilient_on_sample_error(self, mock_hybrid):
+        # First sample triggers malformed JSON error; evaluation must fall back cleanly instead of crashing
+        mock_hybrid.side_effect = [
+            ValueError("Expecting ',' delimiter: line 46 column 6"),
+            {
+                "status": "Faulty",
+                "summary": "Bias step",
+                "highlight_regions": [{"start_time": 4.0, "end_time": 6.0}],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_synthetic_dataset(tmp)
+            summary = evaluate_dataset_folder(
+                tmp, mode="hybrid", api_key="fake_test_key", model="gemini-3.5-flash-lite"
+            )
+            self.assertEqual(summary["total_samples"], 2)
+            self.assertEqual(summary["confusion_matrix"]["tp"], 1)
+            self.assertTrue(os.path.exists(summary["summary_path"]))
 
 
 if __name__ == "__main__":

@@ -535,7 +535,7 @@ class FaultInjectorGUI(QMainWindow):
                 "Hybrid (DSP + PNG)",
                 "DSP Only (Offline)",
                 "Vision Only (PNG)",
-                "Compare All 3 (Ablation)",
+                "Compare All 3 Modes",
             ]
         )
         self.btn_evaluate_dataset = QPushButton("Evaluate Dataset")
@@ -1391,7 +1391,7 @@ class FaultInjectorGUI(QMainWindow):
         model = self.combo_gemini_model.currentText().strip() or DEFAULT_GEMINI_MODELS[0]
         thinking_level = self._get_thinking_level()
 
-        if sel == "Compare All 3 (Ablation)":
+        if sel == "Compare All 3 Modes":
             self._start_worker(
                 "ablate_dataset",
                 {
@@ -1762,12 +1762,14 @@ class FaultInjectorGUI(QMainWindow):
                     f"  - {ftype}: {stats.get('correct', 0)}/{stats.get('total', 0)} "
                     f"({stats.get('detection_rate', 0.0):.1%})"
                 )
-            lines.append(f"Saved: {result.get('summary_path', '')}")
+            lines.append(f"Folder:  {result.get('dataset_dir', '')}")
+            lines.append(f"Summary: {result.get('summary_path', '')}")
+            lines.append(f"Details: {result.get('details_path', '')}")
             self.txt_ai_console.setPlainText("\n".join(lines))
             return
 
         if task_name == "ablate_dataset":
-            lines = ["3-Mode Ablation Comparison:"]
+            lines = ["3-Mode Comparison (DSP vs Vision vs Hybrid):"]
             lines.append("Mode   | Acc   | Prec  | Rec   | F1    | IoU   | TP/FP/TN/FN")
             lines.append("-------+-------+-------+-------+-------+-------+------------")
             for row in result.get("comparison", []):
@@ -1778,7 +1780,9 @@ class FaultInjectorGUI(QMainWindow):
                 )
             if result.get("note"):
                 lines.append(f"Note: {result['note']}")
-            lines.append(f"Saved: {result.get('ablation_csv', '')}")
+            lines.append(f"Folder: {result.get('dataset_dir', '')}")
+            lines.append(f"CSV:    {result.get('comparison_csv', '')}")
+            lines.append(f"JSON:   {result.get('comparison_json', '')}")
             self.txt_ai_console.setPlainText("\n".join(lines))
 
     def _on_ai_failed(

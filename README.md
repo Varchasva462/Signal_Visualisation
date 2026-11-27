@@ -14,7 +14,7 @@ A desktop workbench built with PyQt6 and PyQtGraph for interactive sensor signal
   - **Plain-English Fault Builder**: Converts natural-language fault descriptions into structured fault blocks.
   - **Multimodal Signal Diagnosis & Offline DSP Fallback**: Analyzes signals via Gemini Vision + DSP summary or offline DSP (`signal_metrics.py`), highlights candidate fault intervals on the plot, and suggests useful domain transformations.
 - **Batch Synthetic Dataset Generator (`widgets.py`, `main_window.py`)**: Exports balanced healthy/faulty synthetic datasets containing paired `sample_XXXX_blind.png`, `sample_XXXX_signal.csv`, and `sample_XXXX_gt.json` files.
-- **Quantitative Evaluator & 3-Mode Ablation (`evaluate_dataset.py`)**: Evaluates `dsp` (Offline DSP), `vision` (Blind PNG only), and `hybrid` (DSP + PNG) detection accuracy, precision, recall, F1 score, confusion matrix, temporal IoU, and per-fault-type detection rates, or runs a 3-mode ablation comparison (`ablation_comparison.json` and `ablation_comparison.csv`).
+- **Quantitative Evaluator & 3-Mode Comparison (`evaluate_dataset.py`)**: Evaluates `dsp` (Offline DSP), `vision` (Blind PNG only), and `hybrid` (DSP + PNG) detection accuracy, precision, recall, F1 score, confusion matrix, temporal IoU, and per-fault-type detection rates, or runs a 3-mode method comparison (`mode_comparison.json` and `mode_comparison.csv`).
 - **Diagnosis Reports**: Exports `<stem>_report.md` alongside `<stem>_annotated.png` capturing active plot overlays and ground-truth vs. AI findings.
 
 ## Project Structure
@@ -26,7 +26,7 @@ A desktop workbench built with PyQt6 and PyQtGraph for interactive sensor signal
 - `csv_mapper.py` - Flexible CSV schema inspector and DataFrame normalizer
 - `signal_metrics.py` - Uniform resampling, rolling anomaly statistics, and offline DSP diagnosis
 - `ai_client.py` - Environment key storage, Gemini REST client, vision-only & hybrid callers, and background `QThread` worker
-- `evaluate_dataset.py` - Dataset evaluator, 3-mode ablation benchmark, and CLI runner
+- `evaluate_dataset.py` - Dataset evaluator, 3-mode comparison benchmark, and CLI runner
 - `data_engine.py` - Generator script for included sample CSV telemetry files
 - `styles.py` - Application light palette and Qt stylesheet
 - `tests/` - `unittest` suite covering fault math, CSV mapping, Gemini client mocks, evaluator, and GUI behavior
@@ -70,15 +70,15 @@ Evaluate an exported synthetic dataset directory in offline DSP mode:
 python evaluate_dataset.py --dataset path/to/dataset --mode dsp
 ```
 
-Run a 3-mode ablation comparison (`dsp`, `vision`, `hybrid`) when `GEMINI_API_KEY` is configured:
+Run a 3-mode comparison (`dsp`, `vision`, `hybrid`) when `GEMINI_API_KEY` is configured:
 
 ```bash
-python evaluate_dataset.py --dataset path/to/dataset --mode ablate --model gemini-3.0-flash --thinking low
+python evaluate_dataset.py --dataset path/to/dataset --mode compare --model gemini-3.0-flash --thinking low
 ```
 
 Generated outputs inside `--dataset`:
 - `evaluation_summary_<mode>.json` & `evaluation_details_<mode>.csv`
-- `ablation_comparison.json` & `ablation_comparison.csv` (in `ablate` mode)
+- `mode_comparison.json` & `mode_comparison.csv` (in `compare` mode)
 
 ## Running Tests
 

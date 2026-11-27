@@ -990,9 +990,13 @@ class FaultInjectorGUI(QMainWindow):
     def save_fault_preset_to_path(self, file_path: str) -> str:
         if self.df is None:
             raise ValueError("No signal loaded.")
-        src_min = float(self.df["Timestamp"].min())
-        src_max = float(self.df["Timestamp"].max())
+        t_arr = self.df["Timestamp"].to_numpy(dtype=float)
+        y_arr = self.df["SensorValue"].to_numpy(dtype=float)
+        src_min = float(np.min(t_arr))
+        src_max = float(np.max(t_arr))
         src_span = max(src_max - src_min, 1e-9)
+        src_ptp = max(float(np.ptp(y_arr)), 1e-6)
+        src_med = float(np.median(y_arr))
 
         fault_entries: List[Dict[str, Any]] = []
         for block in self.fault_blocks:
@@ -1007,12 +1011,50 @@ class FaultInjectorGUI(QMainWindow):
             "source_file": self.current_filename,
             "source_time_min": src_min,
             "source_time_max": src_max,
+            "source_val_ptp": round(src_ptp, 6),
+            "source_val_median": round(src_med, 6),
+            "source_sample_count": int(len(self.df)),
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "faults": fault_entries,
         }
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         return file_path
+
+    def _infer_source_stats_from_file(self, data: Dict[str, Any], preset_path: str):
+        """Backfill source signal domain & amplitude stats for legacy presets via source_file."""
+        src_name = data.get("source_file")
+        if not src_name:
+            return None
+        candidates = [
+            os.path.join(os.path.dirname(os.path.abspath(preset_path)), src_name),
+            os.path.join(self.current_file_dir, src_name),
+            os.path.join(os.getcwd(), src_name),
+        ]
+        for cand in candidates:
+            if not cand or not os.path.isfile(cand):
+                continue
+            try:
+                ins = inspect_csv(cand)
+                if not ins["suggested_value"]:
+                    continue
+                src_df, _ = build_standardized_dataframe(
+                    ins["raw_df"], ins["suggested_time"], ins["suggested_value"]
+                )
+                t_arr = src_df["Timestamp"].to_numpy(dtype=float)
+                y_arr = src_df["SensorValue"].to_numpy(dtype=float)
+                if len(t_arr) < 2:
+                    continue
+                return {
+                    "min_t": float(np.min(t_arr)),
+                    "max_t": float(np.max(t_arr)),
+                    "ptp": max(float(np.ptp(y_arr)), 1e-6),
+                    "med": float(np.median(y_arr)),
+                    "count": int(len(src_df)),
+                }
+            except Exception:
+                continue
+        return None
 
     def load_fault_preset(self):
         if self.df is None:
@@ -1048,34 +1090,70 @@ class FaultInjectorGUI(QMainWindow):
             raise ValueError("Preset JSON must contain a 'faults' list.")
 
         dict_faults = [item for item in faults if isinstance(item, dict)]
-        min_t = float(self.df["Timestamp"].min())
-        max_t = float(self.df["Timestamp"].max())
+        t_arr = self.df["Timestamp"].to_numpy(dtype=float)
+        y_arr = self.df["SensorValue"].to_numpy(dtype=float)
+        min_t = float(np.min(t_arr))
+        max_t = float(np.max(t_arr))
         cur_span = max(max_t - min_t, 1e-9)
+        cur_ptp = max(float(np.ptp(y_arr)), 1e-6)
+        cur_med = float(np.median(y_arr))
+        cur_n = int(len(self.df))
 
-        src_min_raw = data.get("source_time_min") if isinstance(data, dict) else None
-        src_max_raw = data.get("source_time_max") if isinstance(data, dict) else None
-        if src_min_raw is not None and src_max_raw is not None:
-            src_min = float(src_min_raw)
-            src_max = float(src_max_raw)
-            src_span = max(src_max - src_min, 1e-9)
+        src_min = data.get("source_time_min") if isinstance(data, dict) else None
+        src_max = data.get("source_time_max") if isinstance(data, dict) else None
+        src_ptp = data.get("source_val_ptp") if isinstance(data, dict) else None
+        src_med = data.get("source_val_median") if isinstance(data, dict) else None
+        src_n = data.get("source_sample_count") if isinstance(data, dict) else None
+
+        if isinstance(data, dict) and (src_min is None or src_ptp is None):
+            inferred = self._infer_source_stats_from_file(data, file_path)
+            if inferred is not None:
+                if src_min is None:
+                    src_min = inferred["min_t"]
+                if src_max is None:
+                    src_max = inferred["max_t"]
+                if src_ptp is None:
+                    src_ptp = inferred["ptp"]
+                if src_med is None:
+                    src_med = inferred["med"]
+                if src_n is None:
+                    src_n = inferred["count"]
+
+        if src_min is not None and src_max is not None:
+            src_min_f = float(src_min)
+            src_max_f = float(src_max)
+            src_span = max(src_max_f - src_min_f, 1e-9)
             same_domain = (
-                abs(src_min - min_t) <= 0.02 * max(cur_span, src_span) + 1e-6
-                and abs(src_max - max_t) <= 0.02 * max(cur_span, src_span) + 1e-6
+                abs(src_min_f - min_t) <= 0.02 * max(cur_span, src_span) + 1e-6
+                and abs(src_max_f - max_t) <= 0.02 * max(cur_span, src_span) + 1e-6
             )
             use_fractional = not same_domain
         else:
-            src_min = min_t
-            src_max = max(
+            src_min_f = min_t
+            src_max_f = max(
                 [float(item.get("end_time", max_t)) for item in dict_faults] + [max_t]
             )
-            src_span = max(src_max - src_min, 1e-9)
-            out_of_bounds = any(
+            src_span = max(src_max_f - src_min_f, 1e-9)
+            same_domain = True
+            use_fractional = any(
                 float(item.get("start_time", min_t)) >= max_t - 1e-9
                 or float(item.get("end_time", max_t)) <= min_t + 1e-9
                 or float(item.get("end_time", max_t)) > max_t + 1e-6
                 for item in dict_faults
             )
-            use_fractional = out_of_bounds
+
+        scale_amplitude = False
+        if src_ptp is not None and src_med is not None:
+            src_ptp_f = max(float(src_ptp), 1e-6)
+            src_med_f = float(src_med)
+            same_scale = (
+                abs(src_ptp_f - cur_ptp) <= 0.25 * max(cur_ptp, src_ptp_f)
+                and abs(src_med_f - cur_med) <= 0.5 * max(cur_ptp, src_ptp_f)
+            )
+            scale_amplitude = not same_domain or not same_scale
+        else:
+            src_ptp_f = cur_ptp
+            src_med_f = cur_med
 
         any_active = any(bool(item.get("active", True)) for item in dict_faults)
         self.clear_all_fault_blocks(replot=False)
@@ -1088,21 +1166,43 @@ class FaultInjectorGUI(QMainWindow):
             f_type = str(item.get("type", "Bias"))
             mag = float(item.get("magnitude", 1.0))
 
+            st_frac = item.get("start_frac")
+            en_frac = item.get("end_frac")
+            if st_frac is None:
+                st_frac = (float(item.get("start_time", src_min_f)) - src_min_f) / src_span
+            if en_frac is None:
+                en_frac = (float(item.get("end_time", src_max_f)) - src_min_f) / src_span
+            st_frac_f = max(0.0, min(1.0, float(st_frac)))
+            en_frac_f = max(0.0, min(1.0, float(en_frac)))
+
             if use_fractional:
-                st_frac = item.get("start_frac")
-                en_frac = item.get("end_frac")
-                if st_frac is None:
-                    st_frac = (float(item.get("start_time", src_min)) - src_min) / src_span
-                if en_frac is None:
-                    en_frac = (float(item.get("end_time", src_max)) - src_min) / src_span
-                st = min_t + max(0.0, min(1.0, float(st_frac))) * cur_span
-                en = min_t + max(0.0, min(1.0, float(en_frac))) * cur_span
+                st = min_t + st_frac_f * cur_span
+                en = min_t + en_frac_f * cur_span
             else:
                 st = max(min_t, min(max_t, float(item.get("start_time", min_t))))
                 en = max(min_t, min(max_t, float(item.get("end_time", max_t))))
 
             if st > en:
                 st, en = en, st
+
+            if scale_amplitude and mag != 0.0:
+                if f_type == "Bias":
+                    mag = round(mag * (cur_ptp / src_ptp_f), 4)
+                elif f_type == "Drift":
+                    src_total_n = int(src_n) if src_n else cur_n
+                    src_len = max(int(round(abs(en_frac_f - st_frac_f) * src_total_n)), 1)
+                    s_idx = int(np.abs(t_arr - st).argmin())
+                    e_idx = int(np.abs(t_arr - en).argmin())
+                    cur_len = max(abs(e_idx - s_idx) + 1, 1)
+                    total_drift_frac = (mag * src_len) / src_ptp_f
+                    scaled = (total_drift_frac * cur_ptp) / cur_len
+                    if abs(scaled) < 1e-4:
+                        scaled = 1e-4 if mag > 0 else -1e-4
+                    mag = round(scaled, 4)
+                elif f_type == "Stuck":
+                    rel_off = (mag - src_med_f) / src_ptp_f
+                    mag = round(cur_med + rel_off * cur_ptp, 4)
+
             expr = str(item.get("custom_expression") or "")
             active = bool(item.get("active", True)) if any_active else True
             block.set_parameters(

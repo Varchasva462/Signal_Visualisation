@@ -238,6 +238,36 @@ class TestPhase1GUI(unittest.TestCase):
             self.assertTrue(self.win.master_mask.any())
             self.assertEqual(self.win.fault_blocks[0].input_custom.text(), "")
 
+            # Legacy Drift preset saved on 5s ECG (mag=0.001, 2.0-3.4s) replicates visibly on 60s temp CSV
+            ecg_preset = os.path.join(tmp, "legacy_ecg.faults.json")
+            with open(ecg_preset, "w", encoding="utf-8") as f:
+                import json as _json
+                _json.dump(
+                    {
+                        "source_file": "ecg_heartbeat_data.csv",
+                        "faults": [
+                            {
+                                "fault_id": 1,
+                                "type": "Drift",
+                                "magnitude": 0.001,
+                                "custom_expression": None,
+                                "start_time": 2.0,
+                                "end_time": 3.4,
+                                "active": True,
+                            }
+                        ],
+                    },
+                    f,
+                )
+            self.assertTrue(self.win.load_csv_from_path(temp_csv, auto_accept_mapping=True))
+            self.win.load_fault_preset_from_path(ecg_preset)
+            ecg_scaled = self.win.fault_blocks[0].to_spec()
+            self.assertAlmostEqual(ecg_scaled["start_time"], 24.0, places=1)
+            self.assertAlmostEqual(ecg_scaled["end_time"], 40.8, places=1)
+            self.assertGreater(ecg_scaled["magnitude"], 0.004)
+            delta = np.abs(self.win.injected_df["SensorValue"] - self.win.df["SensorValue"]).max()
+            self.assertGreater(delta, 1.0)
+
     def test_batch_dataset_export_and_evaluate(self):
         b1 = self.win.fault_blocks[0]
         b1.set_parameters("Bias", 1.5, 1.0, 2.0, active=True, record_history=True)
